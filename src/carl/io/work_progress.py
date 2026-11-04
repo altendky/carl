@@ -248,9 +248,10 @@ async def build_batch(
     assert chunk is not None
     identifiers = cast(list[str], decode_json(str(chunk[0])))
     selected = identifiers[offset : offset + limit]
-    for identifier in selected:
-        await connection.execute(
-            "INSERT OR IGNORE INTO progress_wait_members VALUES(?,?)", (build, identifier)
+    if selected:
+        await connection.executemany(
+            "INSERT OR IGNORE INTO progress_wait_members VALUES(?,?)",
+            ((build, identifier) for identifier in selected),
         )
     revision = await (
         await connection.execute(
