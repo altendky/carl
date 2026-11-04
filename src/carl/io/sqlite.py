@@ -15128,46 +15128,66 @@ class Database:
         if maximum_bytes is not None and (type(maximum_bytes) is not int or maximum_bytes < 0):
             raise ValueError("maximum_bytes must be a nonnegative integer or None")
         async with self._connections.reader() as connection:
+            row = None
+            external_row = None
             if maximum_bytes is not None:
                 cursor = await connection.execute(
                     """
-                    SELECT artifacts.size, length(content.inline_bytes)
+                    SELECT artifacts.sha256, artifacts.size, artifacts.media_type,
+                           artifacts.representation_json, NULL,
+                           length(content.inline_bytes), 0 AS is_external
                     FROM artifacts JOIN content USING (sha256, size)
+                    WHERE artifacts.object_id = ?
+                    UNION ALL
+                    SELECT sha256, size, media_type, representation_json,
+                           locator, NULL, 1 AS is_external
+                    FROM external_artifacts WHERE object_id = ?
+                    ORDER BY is_external
+                    LIMIT 1
+                    """,
+                    (identifier, identifier),
+                )
+                # Exhaust even the unique metadata result before any bounds
+                # error can retain this frame and its pooled reader snapshot.
+                metadata_rows = await cursor.fetchall()
+                if not metadata_rows:
+                    raise KeyError(identifier)
+                metadata_row = metadata_rows[0]
+                if metadata_row[6] == 0:
+                    if any(
+                        _integer(size) > maximum_bytes
+                        for size in (metadata_row[1], metadata_row[5])
+                    ):
+                        raise ValueError("Artifact exceeds maximum_bytes")
+                else:
+                    external_row = metadata_row[:5]
+            if external_row is None:
+                cursor = await connection.execute(
+                    """
+                    SELECT artifacts.sha256, artifacts.size, artifacts.media_type,
+                           artifacts.representation_json, content.inline_bytes
+                    FROM artifacts
+                    JOIN content USING (sha256, size)
                     WHERE artifacts.object_id = ?
                     """,
                     (identifier,),
                 )
-                sizes = await cursor.fetchall()
-                if sizes and any(_integer(size) > maximum_bytes for size in sizes[0]):
-                    raise ValueError("Artifact exceeds maximum_bytes")
-            cursor = await connection.execute(
-                """
-                SELECT artifacts.sha256, artifacts.size, artifacts.media_type,
-                       artifacts.representation_json, content.inline_bytes
-                FROM artifacts
-                JOIN content USING (sha256, size)
-                WHERE artifacts.object_id = ?
-                """,
-                (identifier,),
-            )
-            # Exhaust these unique-row queries before releasing the pooled
-            # reader. A later file error retains this frame in its traceback;
-            # an unstepped cursor would retain the reader's old WAL snapshot.
-            rows = await cursor.fetchall()
-            row = rows[0] if rows else None
-            if row is None:
-                cursor = await connection.execute(
-                    """
-                    SELECT sha256, size, media_type, representation_json, locator
-                    FROM external_artifacts
-                    WHERE object_id = ?
-                    """,
-                    (identifier,),
-                )
-                external_rows = await cursor.fetchall()
-                external_row = external_rows[0] if external_rows else None
-            else:
-                external_row = None
+                # Exhaust these unique-row queries before releasing the pooled
+                # reader. A later file error retains this frame in its traceback;
+                # an unstepped cursor would retain the reader's old WAL snapshot.
+                rows = await cursor.fetchall()
+                row = rows[0] if rows else None
+                if row is None:
+                    cursor = await connection.execute(
+                        """
+                        SELECT sha256, size, media_type, representation_json, locator
+                        FROM external_artifacts
+                        WHERE object_id = ?
+                        """,
+                        (identifier,),
+                    )
+                    external_rows = await cursor.fetchall()
+                    external_row = external_rows[0] if external_rows else None
         if row is not None:
             inline_bytes = row[4]
             if not isinstance(inline_bytes, bytes):
