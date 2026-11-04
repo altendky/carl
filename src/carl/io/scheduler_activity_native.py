@@ -1,0 +1,126 @@
+"""Scheduler transition accounting in the caller's existing writer transaction."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from apsw import Connection
+
+
+def started(connection: Connection, now: int) -> None:
+    connection.execute(
+        "UPDATE scheduler_meta SET value=? WHERE key='started' AND (value=0 OR value>?)", (now, now)
+    )
+
+
+def rollup(
+    connection: Connection,
+    scope: str,
+    now: int,
+    metric: str,
+    *,
+    duration: int | None = None,
+    method: str = "observed_transitions",
+    count: int = 1,
+    censored: bool = False,
+    minute_ns: int,
+    duration_buckets_ns: tuple[int, ...],
+    rollup_row_cap: int,
+) -> None:
+    started(connection, now)
+    bucket = -1
+    if duration is not None and duration >= 0 and not censored:
+        bucket = next(
+            (index for index, upper in enumerate(duration_buckets_ns) if duration <= upper),
+            len(duration_buckets_ns),
+        )
+    valid = duration is not None and duration >= 0 and not censored
+    connection.execute(
+        """INSERT INTO scheduler_rollups VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(scope,minute_ns,metric,method,bucket) DO UPDATE SET
+        count=count+excluded.count,total_ns=total_ns+excluded.total_ns,maximum_ns=max(maximum_ns,excluded.maximum_ns),censored=censored+excluded.censored""",
+        (
+            scope,
+            now // minute_ns * minute_ns,
+            metric,
+            method,
+            bucket,
+            0 if censored else count,
+            duration if valid else 0,
+            duration if valid else 0,
+            int(censored),
+        ),
+    )
+    size = (
+        connection.execute("SELECT value FROM scheduler_meta WHERE key='rollup_rows'")
+    ).fetchone()
+    if size is not None and cast(int, size[0]) > rollup_row_cap:
+        evicted = (
+            connection.execute(
+                "SELECT minute_ns FROM scheduler_rollups ORDER BY minute_ns,scope,metric,method,bucket LIMIT 64"
+            )
+        ).fetchall()
+        if evicted:
+            connection.execute(
+                "UPDATE scheduler_meta SET value=max(value,?) WHERE key='retained_since'",
+                (max(cast(int, row[0]) for row in evicted) + minute_ns,),
+            )
+        connection.execute(
+            "DELETE FROM scheduler_rollups WHERE (scope,minute_ns,metric,method,bucket) IN (SELECT scope,minute_ns,metric,method,bucket FROM scheduler_rollups ORDER BY minute_ns,scope,metric,method,bucket LIMIT 64)"
+        )
+
+
+def finished(
+    connection: Connection,
+    *,
+    stage: str,
+    execution: int,
+    now: int,
+    duration: int | None,
+    outcome: str,
+    minute_ns: int,
+    duration_buckets_ns: tuple[int, ...],
+    rollup_row_cap: int,
+) -> None:
+    row = (
+        connection.execute(
+            "SELECT scope,ended_ns,work_id FROM scheduler_executions WHERE stage_id=? AND execution=?",
+            (stage, execution),
+        )
+    ).fetchone()
+    if row is None or row[1] is not None:
+        return
+    connection.execute(
+        "UPDATE scheduler_executions SET ended_ns=?,outcome=? WHERE stage_id=? AND execution=?",
+        (now, outcome, stage, execution),
+    )
+    scope = str(row[0])
+    rollup(
+        connection,
+        scope,
+        now,
+        "phase_runtime",
+        duration=duration,
+        method="monotonic",
+        censored=duration is None or duration < 0,
+        minute_ns=minute_ns,
+        duration_buckets_ns=duration_buckets_ns,
+        rollup_row_cap=rollup_row_cap,
+    )
+    kind = (
+        "stage_completed"
+        if outcome in ("completed", "suspended")
+        else "stage_cancelled"
+        if outcome == "cancelled"
+        else "stage_failed"
+    )
+    rollup(
+        connection,
+        scope,
+        now,
+        kind,
+        minute_ns=minute_ns,
+        duration_buckets_ns=duration_buckets_ns,
+        rollup_row_cap=rollup_row_cap,
+    )

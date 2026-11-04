@@ -22,9 +22,10 @@ from carl.core.scheduler_activity import (
     SchedulerWorkCounts,
     SchedulerWorkStatus,
 )
+from carl.io import scheduler_activity_native
 
 if TYPE_CHECKING:
-    from apsw import AsyncConnection
+    from apsw import AsyncConnection, Connection
 
 MINUTE_NS = 60_000_000_000
 RETENTION_NS = 24 * 60 * MINUTE_NS
@@ -184,8 +185,8 @@ async def initialize(connection: AsyncConnection) -> None:
 
 
 async def _started(connection: AsyncConnection, now: int) -> None:
-    await connection.execute(
-        "UPDATE scheduler_meta SET value=? WHERE key='started' AND (value=0 OR value>?)", (now, now)
+    await connection.async_run(
+        scheduler_activity_native.started, cast("Connection", cast(object, connection)), now
     )
 
 
@@ -200,51 +201,20 @@ async def rollup(
     count: int = 1,
     censored: bool = False,
 ) -> None:
-    await _started(connection, now)
-    bucket = -1
-    if duration is not None and duration >= 0 and not censored:
-        bucket = next(
-            (
-                index
-                for index, upper in enumerate(SCHEDULER_DURATION_BUCKETS_NS)
-                if duration <= upper
-            ),
-            len(SCHEDULER_DURATION_BUCKETS_NS),
-        )
-    valid = duration is not None and duration >= 0 and not censored
-    await connection.execute(
-        """INSERT INTO scheduler_rollups VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(scope,minute_ns,metric,method,bucket) DO UPDATE SET
-        count=count+excluded.count,total_ns=total_ns+excluded.total_ns,maximum_ns=max(maximum_ns,excluded.maximum_ns),censored=censored+excluded.censored""",
-        (
-            scope,
-            now // MINUTE_NS * MINUTE_NS,
-            metric,
-            method,
-            bucket,
-            0 if censored else count,
-            duration if valid else 0,
-            duration if valid else 0,
-            int(censored),
-        ),
+    await connection.async_run(
+        scheduler_activity_native.rollup,
+        cast("Connection", cast(object, connection)),
+        scope,
+        now,
+        metric,
+        duration=duration,
+        method=method,
+        count=count,
+        censored=censored,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
     )
-    size = await (
-        await connection.execute("SELECT value FROM scheduler_meta WHERE key='rollup_rows'")
-    ).fetchone()
-    if size is not None and cast(int, size[0]) > ROLLUP_ROW_CAP:
-        evicted = await (
-            await connection.execute(
-                "SELECT minute_ns FROM scheduler_rollups ORDER BY minute_ns,scope,metric,method,bucket LIMIT 64"
-            )
-        ).fetchall()
-        if evicted:
-            await connection.execute(
-                "UPDATE scheduler_meta SET value=max(value,?) WHERE key='retained_since'",
-                (max(cast(int, row[0]) for row in evicted) + MINUTE_NS,),
-            )
-        await connection.execute(
-            "DELETE FROM scheduler_rollups WHERE (scope,minute_ns,metric,method,bucket) IN (SELECT scope,minute_ns,metric,method,bucket FROM scheduler_rollups ORDER BY minute_ns,scope,metric,method,bucket LIMIT 64)"
-        )
 
 
 async def close_wait(
@@ -492,36 +462,18 @@ async def finished(
     duration: int | None,
     outcome: str,
 ) -> None:
-    row = await (
-        await connection.execute(
-            "SELECT scope,ended_ns,work_id FROM scheduler_executions WHERE stage_id=? AND execution=?",
-            (stage, execution),
-        )
-    ).fetchone()
-    if row is None or row[1] is not None:
-        return
-    await connection.execute(
-        "UPDATE scheduler_executions SET ended_ns=?,outcome=? WHERE stage_id=? AND execution=?",
-        (now, outcome, stage, execution),
-    )
-    scope = str(row[0])
-    await rollup(
-        connection,
-        scope,
-        now,
-        "phase_runtime",
+    await connection.async_run(
+        scheduler_activity_native.finished,
+        cast("Connection", cast(object, connection)),
+        stage=stage,
+        execution=execution,
+        now=now,
         duration=duration,
-        method="monotonic",
-        censored=duration is None or duration < 0,
+        outcome=outcome,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
     )
-    kind = (
-        "stage_completed"
-        if outcome in ("completed", "suspended")
-        else "stage_cancelled"
-        if outcome == "cancelled"
-        else "stage_failed"
-    )
-    await rollup(connection, scope, now, kind)
 
 
 async def physical_release(
