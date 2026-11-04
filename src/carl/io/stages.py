@@ -384,6 +384,7 @@ class StageManager:
                         provenance=provenance,
                         invocation=invocation,
                         resident_lease=resident_lease,
+                        utc_now_ns=self.utc_now_ns,
                     )
                     lease = result.lease
                 if result is None:

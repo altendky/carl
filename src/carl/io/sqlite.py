@@ -2671,8 +2671,14 @@ class Database:
         provenance: CodeProvenance,
         invocation: dict[str, JsonValue],
         resident_lease: ResidentLease | None = None,
+        utc_now_ns: Callable[[], int] | None = None,
     ) -> StageClaimResult:
-        """Atomically reserve execution, work, resources and HTTP admission, or none."""
+        """Atomically reserve execution, work, resources and HTTP admission, or none.
+
+        An injected clock is sampled after acquiring the writer transaction so
+        queueing cannot consume retry deadlines or initial lease durations.
+        Fixed timestamps retain their existing deterministic caller semantics.
+        """
 
         if now_utc_ns < 0 or lease_duration_ns <= 0:
             raise ValueError("Stage claim timestamps are invalid")
@@ -2682,6 +2688,10 @@ class Database:
         ):
             raise ValueError("Stage execution identities must be nonempty and trimmed")
         async with self._connections.writer() as connection:
+            if utc_now_ns is not None:
+                now_utc_ns = utc_now_ns()
+                if now_utc_ns < 0:
+                    raise ValueError("Stage claim timestamps are invalid")
             preflight = await connection.async_run(
                 stage_claim.preflight,
                 cast("apsw.Connection", cast(object, connection)),
