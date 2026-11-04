@@ -136,6 +136,8 @@ class StageClaimResult(StrictModel):
     lease: StageLease | None
     next_eligible_at_utc_ns: int | None = Field(default=None, ge=0)
     wait_kind: StageWaitKind | None = None
+    # Advisory routing only: the next contender must still pass atomic admission.
+    preferred_work_identifier: str | None = Field(default=None, min_length=1)
 
 
 class WaitWork(StrictModel):

@@ -19,7 +19,9 @@ from carl._tests.test_stage_storage import CAPABILITY, COMPONENT, DURATION, NOW
 from carl._tests.test_worker import _provenance
 from carl.core.fair_scheduling import FairDispatchPage
 from carl.core.resources import ResourceRequest
-from carl.core.work_dispatch import DispatchCandidate
+from carl.core.stages import StageDefinition
+from carl.core.work import WorkCapability, WorkDefinition
+from carl.core.work_dispatch import DispatchCandidate, DispatchPage, WorkDispatchSnapshot
 from carl.io.sqlite import Database
 from carl.io.stages import StageManager
 
@@ -31,7 +33,7 @@ def anyio_backend(request: pytest.FixtureRequest) -> str:
     return str(request.param)
 
 
-async def test_only_available_execution_and_metadata_receivers_are_advertised(
+async def test_page_alternatives_do_not_oversubscribe_execution_and_metadata_receivers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cpu = tuple(_candidate(f"cpu-{index}", ResourceRequest(name="cpu")) for index in range(16))
@@ -44,13 +46,16 @@ async def test_only_available_execution_and_metadata_receivers_are_advertised(
         async with anyio.create_task_group() as tasks:
             tasks.start_soon(harness.dispatcher.run)
             await harness.third_page.wait()
-            assert set(harness.offered) == {"cpu-0", "cpu-1", "metadata-0", "metadata-1"}
+            assert set(harness.offered) == {
+                candidate.work_item_identifier for candidate in (*cpu, *metadata)
+            }
+            assert set(harness.entered) == {"cpu-0", "cpu-1", "metadata-0", "metadata-1"}
             assert harness.physical.get("cpu", 0) == 0
             assert set(harness.dispatcher._pending_admissions) == {"cpu-0", "cpu-1"}
             tasks.cancel_scope.cancel()
 
 
-async def test_only_one_nonfitting_probe_is_offered_without_reserving_other_budgets(
+async def test_page_alternatives_keep_one_probe_without_reserving_other_budgets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     heavy = tuple(
@@ -68,7 +73,7 @@ async def test_only_one_nonfitting_probe_is_offered_without_reserving_other_budg
             tasks.start_soon(harness.dispatcher.run)
             await harness.event("executed-http").wait()
             await harness.event("executed-small").wait()
-            assert set(harness.offered) == {"heavy-0", "small", "http"}
+            assert set(harness.entered) == {"heavy-0", "small", "http"}
             assert harness.dispatcher._pending_admissions["heavy-0"].reservations == ()
             assert harness.physical == {"cpu": 4, "http": 1}
             tasks.cancel_scope.cancel()
@@ -81,6 +86,19 @@ class _GateHarness(_Harness):
         self.offer_batches: list[tuple[str, ...]] = []
         self.claim_number = 0
         self.inflight_claims = 0
+        self.adapter.capability = CAPABILITY
+
+        def initial(work: WorkDefinition, identifier: str, operation: str) -> StageDefinition:
+            return StageDefinition(
+                identifier=identifier,
+                work_item_identifier=work.identifier,
+                operation_identifier=operation,
+                kind=("test", "stage"),
+                payload={},
+                resources=(ResourceRequest(name="cpu"),),
+            )
+
+        self.adapter.initial_stage = initial
         self.dispatcher.manager = cast(
             StageManager,
             cast(
@@ -111,6 +129,43 @@ class _GateHarness(_Harness):
     async def resource_occupancy(self, scope: str) -> dict[str, int]:
         return await self.ledger.resource_occupancy(scope)
 
+    async def dispatch_candidates(self, **arguments: object) -> DispatchPage:
+        return await self.ledger.dispatch_candidates(
+            supported_capabilities=cast(
+                tuple[WorkCapability, ...], arguments["supported_capabilities"]
+            ),
+            now_utc_ns=cast(int, arguments["now_utc_ns"]),
+            limit=cast(int, arguments["limit"]),
+            eligible_identifiers=cast(tuple[str, ...], arguments["eligible_identifiers"]),
+        )
+
+    async def work_dispatch_snapshot(self, identifier: str) -> SimpleNamespace:
+        snapshot = await self.ledger.work_dispatch_snapshot(identifier)
+        return SimpleNamespace(definition=snapshot.definition, snapshot=snapshot)
+
+    async def try_register_initial_stage(
+        self, *arguments: object, **keywords: object
+    ) -> SimpleNamespace:
+        assert len(arguments) == 1 and isinstance(arguments[0], StageDefinition)
+        expected = keywords["expected_snapshot"]
+        assert isinstance(expected, SimpleNamespace)
+        assert isinstance(expected.snapshot, WorkDispatchSnapshot)
+        created = keywords["created_at_utc_ns"]
+        assert isinstance(created, int)
+        registered = await self.ledger.try_register_initial_stage(
+            arguments[0], expected_snapshot=expected.snapshot, created_at_utc_ns=created
+        )
+        if registered.stage_identifier is not None:
+            stage = await self.ledger.stage(registered.stage_identifier)
+            self.stages[stage.identifier] = SimpleNamespace(
+                identifier=stage.identifier,
+                work_item_identifier=stage.work_item_identifier,
+                kind=stage.kind,
+                resources=stage.resources,
+                resident_session_identifier=stage.resident_session_identifier,
+            )
+        return SimpleNamespace(stage_identifier=registered.stage_identifier)
+
     async def offer_fair_dispatch_candidates(self, **arguments: object) -> None:
         identifiers = cast(tuple[str, ...], arguments["work_identifiers"])
         # The advertisement must precede the corresponding receiver handoffs.
@@ -122,7 +177,7 @@ class _GateHarness(_Harness):
 
     @asynccontextmanager
     async def admit(self, identifier: str, **_arguments: object) -> AsyncIterator[SimpleNamespace]:
-        stage = self.stages[identifier]
+        stage = await self.ledger.stage(identifier)
         self.entered.append(str(stage.work_item_identifier))
         self.claim_number += 1
         self.inflight_claims += 1
@@ -142,7 +197,7 @@ class _GateHarness(_Harness):
         finally:
             self.inflight_claims -= 1
         try:
-            yield SimpleNamespace(execution=None if result.lease is None else stage)
+            yield SimpleNamespace(execution=None if result.lease is None else stage, result=result)
         finally:
             if result.lease is not None:
                 with anyio.CancelScope(shield=True):
@@ -238,5 +293,5 @@ async def test_unhanded_initial_winner_cannot_pin_empty_cpu_behind_blocked_head(
                 await harness.third_page.wait()
                 assert any(identifier.startswith("ready-") for identifier in harness.executed)
                 assert await database.fair_admissions("test-host")
-                assert harness.offer_batches[0] == identifiers[:4]
+                assert harness.offer_batches[0] == identifiers
                 tasks.cancel_scope.cancel()

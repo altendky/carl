@@ -2134,8 +2134,34 @@ class Database:
         now_utc_ns: int,
         resident: bool = False,
     ) -> tuple[bool, FairLane | None]:
+        result = await self._fair_gate_result(
+            connection,
+            scope=scope,
+            work_identifier=work_identifier,
+            stage_identifier=stage_identifier,
+            signature=signature,
+            resources=resources,
+            capacities=capacities,
+            now_utc_ns=now_utc_ns,
+            resident=resident,
+        )
+        return result.allowed, result.lane
+
+    async def _fair_gate_result(
+        self,
+        connection: AsyncConnection,
+        *,
+        scope: str,
+        work_identifier: str,
+        stage_identifier: str | None,
+        signature: str,
+        resources: tuple[ResourceRequest, ...],
+        capacities: dict[str, int],
+        now_utc_ns: int,
+        resident: bool = False,
+    ) -> fair_gate.GateResult:
         return await connection.async_run(
-            fair_gate.gate,
+            fair_gate.gate_result,
             cast("apsw.Connection", cast(object, connection)),
             scope=scope,
             work_identifier=work_identifier,
@@ -2712,7 +2738,7 @@ class Database:
             assert work is not None
             network_stage = preflight.network_stage
             execution = _integer(stage[2]) + 1
-            fair_allowed, fair_lane = await self._fair_gate(
+            fair_result = await self._fair_gate_result(
                 connection,
                 scope=resource_scope,
                 work_identifier=definition.work_item_identifier,
@@ -2722,7 +2748,8 @@ class Database:
                 capacities=capacities,
                 now_utc_ns=now_utc_ns,
             )
-            if not fair_allowed:
+            fair_lane = fair_result.lane
+            if not fair_result.allowed:
                 return await self._stage_wait(
                     connection,
                     stage_identifier,
@@ -2730,6 +2757,7 @@ class Database:
                         lease=None,
                         wait_kind=StageWaitKind.OWNERSHIP,
                         next_eligible_at_utc_ns=now_utc_ns + 100_000_000,
+                        preferred_work_identifier=fair_result.preferred_work_identifier,
                     ),
                     now_utc_ns,
                     coordination_scope=resource_scope,

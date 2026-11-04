@@ -6,7 +6,7 @@ from typing import cast
 
 import anyio
 
-from carl.core.fair_scheduling import FairDispatchCursor
+from carl.core.fair_scheduling import FAIR_OFFER_NS, FairDispatchCursor
 from carl.core.models import CodeProvenance, JsonValue
 from carl.core.resources import ResourceRequest
 from carl.core.scheduler_activity import (
@@ -22,6 +22,9 @@ from carl.io.sqlite import LeaseLostError
 from carl.io.stage_policy import invalid_initial_stage
 from carl.io.stage_workers import StageHandlerRegistry
 from carl.io.stages import StageManager
+
+_PREFERRED_HINT_NS = 5 * FAIR_OFFER_NS
+_PREFERRED_LIMIT = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +55,59 @@ class StageDispatcher:
     _expired_time: int | None = field(default=None, init=False)
     _progress_after: str | None = field(default=None, init=False)
     _progress_reconcile_at: int = field(default=0, init=False)
+    _preferred: dict[str, int] = field(default_factory=dict, init=False)
+
+    def _prefer(self, identifier: str | None) -> None:
+        if (
+            identifier is None
+            or identifier in self._queued
+            or identifier in self.residents.owned_work_identifiers
+            or (
+                self.eligible_identifiers is not None
+                and identifier not in self.eligible_identifiers
+            )
+        ):
+            return
+        self._preferred.pop(identifier, None)
+        if len(self._preferred) >= _PREFERRED_LIMIT:
+            self._preferred.pop(next(iter(self._preferred)))
+        # Routing advice may outlive an offer while a busy writer finishes a
+        # pass. Current point discovery and atomic admission revalidate it.
+        self._preferred[identifier] = self.manager.utc_now_ns() + _PREFERRED_HINT_NS
+
+    async def _preferred_candidates(
+        self, capabilities: tuple[WorkCapability, ...]
+    ) -> tuple[DispatchCandidate, ...]:
+        now = self.manager.utc_now_ns()
+        for identifier, expiry in tuple(self._preferred.items()):
+            if (
+                expiry <= now
+                or identifier in self._queued
+                or identifier in self.residents.owned_work_identifiers
+                or (
+                    self.eligible_identifiers is not None
+                    and identifier not in self.eligible_identifiers
+                )
+            ):
+                self._preferred.pop(identifier, None)
+        identifiers = tuple(self._preferred)
+        if not identifiers:
+            return ()
+        page = await self.manager.database.dispatch_candidates(
+            supported_capabilities=capabilities,
+            now_utc_ns=now,
+            limit=len(identifiers),
+            eligible_identifiers=identifiers,
+        )
+        available = {
+            candidate.work_item_identifier: candidate
+            for candidate in page.items
+            if candidate.work_item_identifier in identifiers
+            and candidate.capability in capabilities
+            and candidate.work_item_identifier not in self._queued
+            and candidate.work_item_identifier not in self.residents.owned_work_identifiers
+        }
+        return tuple(available[identifier] for identifier in identifiers if identifier in available)
 
     async def _progress(self) -> bool:
         now = self.manager.utc_now_ns()
@@ -200,6 +256,8 @@ class StageDispatcher:
                         self._pending_admissions.pop(candidate.work_item_identifier, None)
                         if admission.execution is not None:
                             await self.registry.execute(admission.execution)
+                        else:
+                            self._prefer(admission.result.preferred_work_identifier)
                 except (WorkCancellationRequestedError, ResourceLeaseLost, LeaseLostError):
                     # Exact fences/recovery own cancellation and interrupted phases.
                     # A race with another dispatcher is an ordinary declined turn.
@@ -240,19 +298,28 @@ class StageDispatcher:
                 # Recovery is independent of the advisory capacity filter.
                 await self._recover()
                 progress_pending = await self._progress()
+                capabilities = tuple(adapter.capability for adapter in self.registry.adapters)
+                preferred = await self._preferred_candidates(capabilities)
                 if self._pass_time is None:
                     self._pass_time = self.manager.utc_now_ns()
                 page = await self.manager.database.fair_dispatch_candidates(
                     scope=self.manager.resources.scope,
-                    supported_capabilities=tuple(
-                        adapter.capability for adapter in self.registry.adapters
-                    ),
+                    supported_capabilities=capabilities,
                     now_utc_ns=self._pass_time,
-                    limit=self.page_size,
+                    limit=min(self.page_size, 256 - len(preferred)),
                     after=self._after,
                     eligible_identifiers=self.eligible_identifiers,
                     excluded_identifiers=tuple(self._queued)
                     + self.residents.owned_work_identifiers,
+                )
+                preferred_ids = {candidate.work_item_identifier for candidate in preferred}
+                candidates = (
+                    *preferred,
+                    *(
+                        candidate
+                        for candidate in page.items
+                        if candidate.work_item_identifier not in preferred_ids
+                    ),
                 )
                 # Capture hints before the ledger read: a runner may commit and
                 # clear its hint while that read is in flight. Full reservations
@@ -274,11 +341,21 @@ class StageDispatcher:
                 )
                 execution_receivers = execution_send.statistics().tasks_waiting_receive
                 metadata_receivers = metadata_send.statistics().tasks_waiting_receive
+                offers = tuple(
+                    candidate.work_item_identifier
+                    for candidate in candidates
+                    if (
+                        execution_receivers if self._requirements(candidate) else metadata_receivers
+                    )
+                    and candidate.work_item_identifier not in self._queued
+                    and candidate.work_item_identifier not in self.residents.owned_work_identifiers
+                    and (candidate.stage_kind is None or not self.is_owned(candidate.stage_kind))
+                )
                 planned: list[tuple[DispatchCandidate, _PendingAdmission]] = []
                 planned_identifiers: set[str] = set()
                 handed_off = False
                 observations: list[SchedulerWaitObservation] = []
-                for candidate in page.items:
+                for candidate in candidates:
                     if (
                         candidate.work_item_identifier in self._queued
                         or candidate.work_item_identifier in planned_identifiers
@@ -348,14 +425,10 @@ class StageDispatcher:
                     for request in reservations:
                         occupied[request.name] = occupied.get(request.name, 0) + request.units
                     weighted_probe_pending = weighted_probe_pending or weighted_probe
-                offers = tuple(
-                    candidate.work_item_identifier
-                    for candidate, _ in planned
-                    if candidate.stage_kind is None or not self.is_owned(candidate.stage_kind)
-                )
                 if offers:
-                    # Every advertised alternative has a receiver and a feasible
-                    # handoff. Publish the whole plan before runners can claim.
+                    # Atomic fairness needs every executable page alternative,
+                    # including those beyond this turn's handoff capacity. A
+                    # declined turn prioritizes the authoritative winner next.
                     await self.manager.database.offer_fair_dispatch_candidates(
                         scope=self.manager.resources.scope,
                         work_identifiers=offers,
@@ -368,6 +441,7 @@ class StageDispatcher:
                     self._queued.add(candidate.work_item_identifier)
                     try:
                         channel.send_nowait(candidate)
+                        self._preferred.pop(candidate.work_item_identifier, None)
                         self._pending_admissions[candidate.work_item_identifier] = admission
                         handed_off = True
                     except anyio.WouldBlock:
