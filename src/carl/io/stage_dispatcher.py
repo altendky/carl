@@ -254,23 +254,6 @@ class StageDispatcher:
                     excluded_identifiers=tuple(self._queued)
                     + self.residents.owned_work_identifiers,
                 )
-                execution_ready = execution_send.statistics().tasks_waiting_receive > 0
-                metadata_ready = metadata_send.statistics().tasks_waiting_receive > 0
-                offers = tuple(
-                    candidate.work_item_identifier
-                    for candidate in page.items
-                    if (execution_ready if self._requirements(candidate) else metadata_ready)
-                    and (candidate.stage_kind is None or not self.is_owned(candidate.stage_kind))
-                )
-                if offers:
-                    # Advertise the alternatives this idle driver can execute
-                    # before a stale page can bypass the current fair winner.
-                    # Busy lanes do not renew speculative readiness leases.
-                    await self.manager.database.offer_fair_dispatch_candidates(
-                        scope=self.manager.resources.scope,
-                        work_identifiers=offers,
-                        now_utc_ns=self.manager.utc_now_ns(),
-                    )
                 # Capture hints before the ledger read: a runner may commit and
                 # clear its hint while that read is in flight. Full reservations
                 # may count twice for one page, rather than disappear from both.
@@ -289,19 +272,24 @@ class StageDispatcher:
                     )
                     for admission in pending
                 )
+                execution_receivers = execution_send.statistics().tasks_waiting_receive
+                metadata_receivers = metadata_send.statistics().tasks_waiting_receive
+                planned: list[tuple[DispatchCandidate, _PendingAdmission]] = []
+                planned_identifiers: set[str] = set()
                 handed_off = False
                 observations: list[SchedulerWaitObservation] = []
                 for candidate in page.items:
-                    if candidate.work_item_identifier in self._queued:
+                    if (
+                        candidate.work_item_identifier in self._queued
+                        or candidate.work_item_identifier in planned_identifiers
+                    ):
                         continue
                     if candidate.resident_session_identifier is not None and self.residents.owns(
                         candidate.resident_session_identifier
                     ):
                         continue
                     requirements = self._requirements(candidate)
-                    if not (execution_ready if requirements else metadata_ready):
-                        # A receiver can become idle during the occupancy read.
-                        # Refresh and advertise that lane before handing it work.
+                    if (execution_receivers if requirements else metadata_receivers) <= 0:
                         if len(observations) < 32:
                             observations.append(
                                 self._wait_observation(
@@ -347,23 +335,40 @@ class StageDispatcher:
                                 )
                             )
                         continue
+                    # A plan reserves the current page's receiver and advisory
+                    # budget before publishing any fair offer. Nonfitting CPU
+                    # probes consume a receiver without reserving resources.
+                    reservations = () if weighted_probe else requirements
+                    planned.append((candidate, _PendingAdmission(requirements, reservations)))
+                    planned_identifiers.add(candidate.work_item_identifier)
+                    if requirements:
+                        execution_receivers -= 1
+                    else:
+                        metadata_receivers -= 1
+                    for request in reservations:
+                        occupied[request.name] = occupied.get(request.name, 0) + request.units
+                    weighted_probe_pending = weighted_probe_pending or weighted_probe
+                offers = tuple(
+                    candidate.work_item_identifier
+                    for candidate, _ in planned
+                    if candidate.stage_kind is None or not self.is_owned(candidate.stage_kind)
+                )
+                if offers:
+                    # Every advertised alternative has a receiver and a feasible
+                    # handoff. Publish the whole plan before runners can claim.
+                    await self.manager.database.offer_fair_dispatch_candidates(
+                        scope=self.manager.resources.scope,
+                        work_identifiers=offers,
+                        now_utc_ns=self.manager.utc_now_ns(),
+                    )
+                for candidate, admission in planned:
                     # Initial adapters may need a payload point read. They use
                     # the execution lane until their actual stage is registered.
-                    channel = metadata_send if not requirements else execution_send
+                    channel = metadata_send if not admission.requirements else execution_send
                     self._queued.add(candidate.work_item_identifier)
                     try:
                         channel.send_nowait(candidate)
-                        # One nonfitting CPU probe can establish an aged drain,
-                        # but cannot reserve any budget while it awaits that
-                        # decision. It may race a later physical grant; atomic
-                        # admission remains authoritative for that bounded probe.
-                        reservations = () if weighted_probe else requirements
-                        self._pending_admissions[candidate.work_item_identifier] = (
-                            _PendingAdmission(requirements, reservations)
-                        )
-                        for request in reservations:
-                            occupied[request.name] = occupied.get(request.name, 0) + request.units
-                        weighted_probe_pending = weighted_probe_pending or weighted_probe
+                        self._pending_admissions[candidate.work_item_identifier] = admission
                         handed_off = True
                     except anyio.WouldBlock:
                         self._queued.remove(candidate.work_item_identifier)
@@ -371,7 +376,9 @@ class StageDispatcher:
                             observations.append(
                                 self._wait_observation(
                                     candidate,
-                                    "execution_runner" if requirements else "metadata_runner",
+                                    "execution_runner"
+                                    if admission.requirements
+                                    else "metadata_runner",
                                 )
                             )
                 if observations:

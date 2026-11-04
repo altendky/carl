@@ -59,6 +59,9 @@ def prepare_admission(
         )
     ).fetchall()
     occupied = {str(row[0]): _integer(row[1]) for row in occupied_rows}
+    # Match discovery's aged (original readiness, work ID) order. Ordinary
+    # priority/backoff ties can otherwise select an offered row the driver
+    # never submits, repeatedly rejecting its capacity-limited page head.
     rows = (
         connection.execute(
             """SELECT offer.work_item_id,offer.stage_id,offer.signature,offer.resources_json,
@@ -81,9 +84,18 @@ def prepare_admission(
             workspace.sequence,owner.workspace_key,roots.sequence,owner.root_request_identifier,
             CASE WHEN f.ready_since_utc_ns<=? THEN 0 ELSE 1 END,
             CASE WHEN f.ready_since_utc_ns<=? THEN f.ready_since_utc_ns ELSE 0 END,
+            CASE WHEN f.ready_since_utc_ns<=? THEN offer.work_item_id ELSE '' END,
             f.priority DESC,f.available_at_utc_ns,f.created_at_utc_ns,offer.work_item_id
         LIMIT 256""",
-            (scope, lane.value, now, now, now - FAIR_AGING_NS, now - FAIR_AGING_NS),
+            (
+                scope,
+                lane.value,
+                now,
+                now,
+                now - FAIR_AGING_NS,
+                now - FAIR_AGING_NS,
+                now - FAIR_AGING_NS,
+            ),
         )
     ).fetchall()
     return AdmissionFacts(occupied, tuple(rows))
