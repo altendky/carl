@@ -518,6 +518,7 @@ async def managed_worker_pool(
                     eligible_identifiers=eligible_identifiers,
                     execution_count=worker_count,
                 )
+                residents.on_preferred_work = dispatcher.prefer_work
 
                 async def dispatch() -> None:
                     if composition is not None and composition.dispatch_gate is not None:
@@ -531,6 +532,7 @@ async def managed_worker_pool(
                 try:
                     yield WorkRuntime(database=database, registry=registry, stages=stages)
                 finally:
+                    residents.on_preferred_work = None
                     task_group.cancel_scope.cancel()
         finally:
             provider_tasks.cancel_scope.cancel()

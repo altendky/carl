@@ -57,6 +57,10 @@ class StageDispatcher:
     _progress_reconcile_at: int = field(default=0, init=False)
     _preferred: dict[str, int] = field(default_factory=dict, init=False)
 
+    def prefer_work(self, identifier: str) -> None:
+        """Route advisory winner feedback through the ordinary bounded hint queue."""
+        self._prefer(identifier)
+
     def _prefer(self, identifier: str | None) -> None:
         if (
             identifier is None
