@@ -30,6 +30,7 @@ class ReaderPoolClosedError(DatabaseWrapperError):
 
 
 DEFAULT_BUSY_TIMEOUT_MS = 30_000
+DEFAULT_WRITER_CACHE_KIB = 65_536
 _CLEANUP_TIMEOUT_SECONDS = 35
 _BUSY_RETRY_SECONDS = 0.005
 
@@ -138,9 +139,12 @@ class DatabaseConnections:
         reader_count: int = 4,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         synchronous: str = "FULL",
+        writer_cache_kib: int = DEFAULT_WRITER_CACHE_KIB,
     ) -> AsyncGenerator[DatabaseConnections]:
         if reader_count < 1:
             raise ValueError("At least one reader connection is required")
+        if type(writer_cache_kib) is not int or not 1 <= writer_cache_kib <= 262_144:
+            raise ValueError("Writer page-cache budget must be an integer between 1 and 262144 KiB")
         if create:
             path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -163,6 +167,11 @@ class DatabaseConnections:
                 query_only=False,
                 busy_timeout_ms=busy_timeout_ms,
             )
+            # Negative values express a connection-local target in KiB. Readers
+            # retain their SQLite default cache budget, independently of this writer.
+            await writer.execute(f"PRAGMA cache_size = {-writer_cache_kib}")
+            if await _rows(writer, "PRAGMA cache_size") != [(-writer_cache_kib,)]:
+                raise DatabaseWrapperError("SQLite writer page-cache budget did not match")
             journal_mode = await _rows(writer, "PRAGMA journal_mode = WAL")
             if journal_mode != [("wal",)]:
                 raise DatabaseWrapperError("SQLite did not enable WAL journal mode")

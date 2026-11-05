@@ -210,7 +210,7 @@ from carl.io import (
 from carl.io import fair_scheduling as fair_sql
 from carl.io import scheduler_activity as scheduler_sql
 from carl.io import work_progress as progress_sql
-from carl.io.db import DEFAULT_BUSY_TIMEOUT_MS, DatabaseConnections
+from carl.io.db import DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_WRITER_CACHE_KIB, DatabaseConnections
 from carl.route_cutover import rebuild_work_definition
 
 if TYPE_CHECKING:
@@ -4445,10 +4445,14 @@ class Database:
         *,
         initialize: bool = False,
         reader_count: int = 4,
+        writer_cache_kib: int = DEFAULT_WRITER_CACHE_KIB,
         prepare_schema: bool = True,
         resource_capacities: dict[str, int] | None = None,
     ) -> AsyncGenerator[Database]:
         """Open the database, normally migrating and validating before yielding it.
+
+        ``writer_cache_kib`` is a connection-local suggested page-cache target,
+        not an RSS cap; reader cache budgets are unchanged.
 
         ``prepare_schema=False`` is reserved for service boundaries that must complete
         their transport handshake before a potentially long migration.  Such callers
@@ -4467,6 +4471,7 @@ class Database:
             path,
             create=not path_exists,
             reader_count=reader_count,
+            writer_cache_kib=writer_cache_kib,
         ) as connections:
             database = cls(path=path, connections=connections)
             if prepare_schema:
