@@ -9873,6 +9873,23 @@ class Database:
                 lease_token=lease_token,
                 worker_identifier=worker_identifier,
             )
+            if _prepared is not None:
+                published = await connection.async_run(
+                    checkpoint_publication.publish,
+                    cast("apsw.Connection", cast(object, connection)),
+                    operation_id=operation_id,
+                    work_item_identifier=work_item_identifier,
+                    lease_token=lease_token,
+                    worker_identifier=worker_identifier,
+                    records=records,
+                    artifacts=artifacts,
+                    outputs=outputs,
+                    inputs=inputs,
+                    prepared=_prepared,
+                )
+                if not published:
+                    raise LeaseLostError("The lease changed during checkpoint publication")
+                return
             for index, operation_input in enumerate(inputs):
                 await connection.execute(
                     "INSERT OR IGNORE INTO operation_inputs VALUES (?, ?, ?)",

@@ -26,6 +26,10 @@ VALUES ({work},(SELECT revision FROM work_progress_clock WHERE singleton=1),
 ON CONFLICT(child_work_id) DO UPDATE SET latest_revision=excluded.latest_revision;
 """
 
+MARK_STATEMENTS = tuple(
+    statement for statement in _MARK_SQL.format(work="?").split(";") if statement.strip()
+)
+
 PROGRESS_SCHEMA = (
     """
 CREATE TABLE IF NOT EXISTS work_progress_clock(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL) STRICT;
@@ -120,9 +124,8 @@ async def ticket(connection: AsyncConnection) -> int:
 
 async def mark(connection: AsyncConnection, work: str) -> None:
     # A single bound parameter is reused across this short semantic publication.
-    for statement in _MARK_SQL.format(work="?").split(";"):
-        if statement.strip():
-            await connection.execute(statement, (work,) if "?" in statement else ())
+    for statement in MARK_STATEMENTS:
+        await connection.execute(statement, (work,) if "?" in statement else ())
 
 
 async def wake(connection: AsyncConnection, build: str, now: int) -> int:
