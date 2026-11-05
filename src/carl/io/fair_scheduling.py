@@ -347,10 +347,13 @@ async def initialize_legacy_lease_projection(connection: AsyncConnection) -> Non
     )
 
 
-async def scheduling(connection: AsyncConnection, work_identifier: str) -> SchedulingContext:
+async def _scheduling_owner(
+    connection: AsyncConnection, work_identifier: str
+) -> tuple[SchedulingContext, str, str]:
     row = await (
         await connection.execute(
-            "SELECT scheduling_json FROM work_scheduling WHERE work_item_id=?", (work_identifier,)
+            "SELECT scheduling_json,root_request_identifier,workspace_key FROM work_scheduling WHERE work_item_id=?",
+            (work_identifier,),
         )
     ).fetchone()
     if row is None:
@@ -359,8 +362,13 @@ async def scheduling(connection: AsyncConnection, work_identifier: str) -> Sched
         ).fetchone()
         if exists is None:
             raise KeyError(work_identifier)
-        return LEGACY_CONTEXT
-    return SchedulingContext.model_validate_json(str(row[0]))
+        return LEGACY_CONTEXT, '["legacy"]', '["legacy"]'
+    return SchedulingContext.model_validate_json(str(row[0])), str(row[1]), str(row[2])
+
+
+async def scheduling(connection: AsyncConnection, work_identifier: str) -> SchedulingContext:
+    context, _, _ = await _scheduling_owner(connection, work_identifier)
+    return context
 
 
 def _immediate_parent_kind(kind: tuple[str, ...]) -> bool:
@@ -379,21 +387,14 @@ async def assign_owner(
     inherited_key: str | None = None
     inherited_workspace: str | None = None
     if requester.parent_work_identifier is not None:
-        parent = await scheduling(connection, requester.parent_work_identifier)
+        parent, inherited_key, inherited_workspace = await _scheduling_owner(
+            connection, requester.parent_work_identifier
+        )
         if context is not None and context != parent:
             raise ValueError(
                 "Scheduling context differs from the explicit parent's canonical owner"
             )
         context = parent
-        row = await (
-            await connection.execute(
-                "SELECT root_request_identifier,workspace_key FROM work_scheduling WHERE work_item_id=?",
-                (requester.parent_work_identifier,),
-            )
-        ).fetchone()
-        inherited_key, inherited_workspace = (
-            ('["legacy"]', '["legacy"]') if row is None else (str(row[0]), str(row[1]))
-        )
     existing = await (
         await connection.execute(
             "SELECT 1 FROM work_scheduling WHERE work_item_id=?", (work_identifier,)
@@ -427,17 +428,8 @@ async def assign_owner(
             )
         ).fetchone()
         if row is not None:
-            context = await scheduling(connection, str(row[0]))
-            parent_row = await (
-                await connection.execute(
-                    "SELECT root_request_identifier,workspace_key FROM work_scheduling WHERE work_item_id=?",
-                    (str(row[0]),),
-                )
-            ).fetchone()
-            inherited_key, inherited_workspace = (
-                ('["legacy"]', '["legacy"]')
-                if parent_row is None
-                else (str(parent_row[0]), str(parent_row[1]))
+            context, inherited_key, inherited_workspace = await _scheduling_owner(
+                connection, str(row[0])
             )
         elif requester.kind in {
             ("carl", "mcp", "create_workspace_search"),
@@ -765,16 +757,7 @@ async def charge(
     token: str,
     now: int,
 ) -> FairAdmission:
-    context = await scheduling(connection, work_identifier)
-    owner = await (
-        await connection.execute(
-            "SELECT root_request_identifier,workspace_key FROM work_scheduling WHERE work_item_id=?",
-            (work_identifier,),
-        )
-    ).fetchone()
-    root_key, key = (
-        ('["legacy"]', '["legacy"]') if owner is None else (str(owner[0]), str(owner[1]))
-    )
+    context, root_key, key = await _scheduling_owner(connection, work_identifier)
     await ensure_services(connection, context, root_key, key)
     await connection.execute(
         "UPDATE fair_lanes SET sequence=sequence+1, interactive_streak=CASE WHEN ?='interactive' THEN min(interactive_streak+1,?) ELSE 0 END WHERE scope=? AND lane=?",
