@@ -433,24 +433,12 @@ async def claimed(
 
 async def after_transition(connection: AsyncConnection, now: int) -> None:
     """End a censored interval only after all potentially missing executions stop."""
-    row = await (
-        await connection.execute(
-            "SELECT value FROM scheduler_meta WHERE key='active_loss_at' AND value>0"
-        )
-    ).fetchone()
-    if row is None:
-        return
-    running = await (
-        await connection.execute(
-            "SELECT value FROM scheduler_gauges WHERE subject='stage' AND state='running'"
-        )
-    ).fetchone()
-    if running is not None and running[0] == 0:
-        await connection.execute(
-            "UPDATE scheduler_meta SET value=max(value,?) WHERE key='retained_since'",
-            ((max(now, cast(int, row[0])) // MINUTE_NS + 1) * MINUTE_NS,),
-        )
-        await connection.execute("UPDATE scheduler_meta SET value=0 WHERE key='active_loss_at'")
+    await connection.async_run(
+        scheduler_activity_native.after_transition,
+        cast("Connection", cast(object, connection)),
+        now,
+        minute_ns=MINUTE_NS,
+    )
 
 
 async def finished(

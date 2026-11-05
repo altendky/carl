@@ -287,10 +287,28 @@ async def test_unhanded_initial_winner_cannot_pin_empty_cpu_behind_blocked_head(
         )
         harness = _GateHarness(database, page)
         _without_recovery(monkeypatch)
+
+        async def settled_progress() -> bool:
+            # Settle finite admission work before the dispatcher reads winner
+            # hints, not after that read inside synthetic discovery. Otherwise
+            # a blocked stage lookup can let the fake clock advance a page
+            # before its hint exists. Long-running handlers clear their hints.
+            await anyio.wait_all_tasks_blocked()
+            while harness.inflight_claims or harness.dispatcher._pending_admissions:
+                await anyio.sleep(0.001)
+            return False
+
+        monkeypatch.setattr(harness.dispatcher, "_progress", settled_progress)
         with anyio.fail_after(5):
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(harness.dispatcher.run)
                 await harness.third_page.wait()
+                # The routed initial winner may finish admission after the
+                # other second-turn contenders decline. They must run on the
+                # next turn, rather than depend on that registration race.
+                await harness.event("executed-ready-0").wait()
+                assert "initial" in harness.executed
+                assert harness.page_reads <= 4
                 assert any(identifier.startswith("ready-") for identifier in harness.executed)
                 assert await database.fair_admissions("test-host")
                 assert harness.offer_batches[0] == identifiers

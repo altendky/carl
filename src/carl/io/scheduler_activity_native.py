@@ -71,6 +71,24 @@ def rollup(
         )
 
 
+def after_transition(connection: Connection, now: int, *, minute_ns: int) -> None:
+    """End a censored interval only after potentially missing executions stop."""
+    row = connection.execute(
+        "SELECT value FROM scheduler_meta WHERE key='active_loss_at' AND value>0"
+    ).fetchone()
+    if row is None:
+        return
+    running = connection.execute(
+        "SELECT value FROM scheduler_gauges WHERE subject='stage' AND state='running'"
+    ).fetchone()
+    if running is not None and running[0] == 0:
+        connection.execute(
+            "UPDATE scheduler_meta SET value=max(value,?) WHERE key='retained_since'",
+            ((max(now, cast(int, row[0])) // minute_ns + 1) * minute_ns,),
+        )
+        connection.execute("UPDATE scheduler_meta SET value=0 WHERE key='active_loss_at'")
+
+
 def finished(
     connection: Connection,
     *,

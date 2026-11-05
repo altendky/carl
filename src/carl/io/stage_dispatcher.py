@@ -434,6 +434,10 @@ class StageDispatcher:
                         work_identifiers=offers,
                         now_utc_ns=self.manager.utc_now_ns(),
                     )
+                # Commit cleanup may have shielded a pending runtime shutdown
+                # while its receivers closed. Deliver cancellation before the
+                # synchronous handoff loop can send to those closed runners.
+                await anyio.lowlevel.checkpoint_if_cancelled()
                 for candidate, admission in planned:
                     # Initial adapters may need a payload point read. They use
                     # the execution lane until their actual stage is registered.

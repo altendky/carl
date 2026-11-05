@@ -199,7 +199,14 @@ from carl.core.work_dispatch import (
 )
 from carl.core.work_progress import ProgressDrainResult, ProgressReconcilePage
 from carl.core.worker import FollowOnWork
-from carl.io import fair_eligibility, fair_gate, lease_fences_native, stage_claim
+from carl.io import (
+    checkpoint_publication,
+    fair_eligibility,
+    fair_gate,
+    lease_fences_native,
+    stage_claim,
+    stage_suspend,
+)
 from carl.io import fair_scheduling as fair_sql
 from carl.io import scheduler_activity as scheduler_sql
 from carl.io import work_progress as progress_sql
@@ -3265,6 +3272,14 @@ class Database:
             and continuation != lease.definition
         ):
             raise ValueError("A changed continuation requires a fresh stage identifier")
+        prepared_checkpoint = self._prepare_checkpoint_publication(
+            records=records,
+            artifacts=artifacts,
+            outputs=outputs,
+            inputs=inputs,
+            checkpoint_result=wait.result,
+        )
+        prepared_suspension = stage_suspend.prepare(lease, wait)
         async with self._connections.writer() as connection:
             if not await self.validate_stage(lease, now_utc_ns=now_utc_ns):
                 raise LeaseLostError("The stage no longer owns its execution")
@@ -3287,7 +3302,20 @@ class Database:
                 outputs=outputs,
                 inputs=inputs,
                 checkpoint_result=wait.result,
+                _prepared=prepared_checkpoint,
             )
+            if prepared_suspension is not None:
+                await connection.async_run(
+                    stage_suspend.suspend,
+                    cast("apsw.Connection", cast(object, connection)),
+                    lease=lease,
+                    wait=wait,
+                    prepared=prepared_suspension,
+                    now=now_utc_ns,
+                )
+                return
+            # Preserve lazy validation/error ordering for values that could not
+            # be speculatively serialized before acquiring writer ownership.
             await self._finish_stage_network(
                 connection,
                 lease,
@@ -9614,6 +9642,24 @@ class Database:
         ):
             raise LeaseLostError("The operation is not bound to this leased work attempt")
 
+    def _prepare_checkpoint_publication(
+        self,
+        *,
+        records: Sequence[RecordDraft],
+        artifacts: Sequence[ArtifactDraft],
+        outputs: Sequence[NamedOutput],
+        inputs: Sequence[NamedInput],
+        checkpoint_result: JsonValue,
+    ) -> checkpoint_publication.PreparedCheckpointPublication | None:
+        return checkpoint_publication.prepare(
+            records=records,
+            artifacts=artifacts,
+            outputs=outputs,
+            inputs=inputs,
+            checkpoint_result=checkpoint_result,
+            saved_image_lookup_rows=self._saved_image_lookup_rows,
+        )
+
     async def _publish_operation_objects(
         self,
         connection: AsyncConnection,
@@ -9622,22 +9668,40 @@ class Database:
         records: Sequence[RecordDraft],
         artifacts: Sequence[ArtifactDraft],
         outputs: Sequence[NamedOutput],
+        _prepared: checkpoint_publication.PreparedCheckpointPublication | None = None,
     ) -> None:
         if records:
             await connection.executemany(
                 "INSERT INTO objects VALUES (?, 'record', ?, ?)",
-                ((record.identifier, _json(list(record.kind)), operation_id) for record in records),
+                (
+                    (
+                        record.identifier,
+                        _json(list(record.kind))
+                        if _prepared is None
+                        else _prepared.record_kinds[index],
+                        operation_id,
+                    )
+                    for index, record in enumerate(records)
+                ),
             )
             await connection.executemany(
                 "INSERT INTO records VALUES (?, ?, ?)",
                 (
-                    (record.identifier, record.schema_version, _json(record.value))
-                    for record in records
+                    (
+                        record.identifier,
+                        record.schema_version,
+                        _json(record.value)
+                        if _prepared is None
+                        else _prepared.record_values[index],
+                    )
+                    for index, record in enumerate(records)
                 ),
             )
             await self._publish_saved_image_lookup(
                 connection,
-                tuple(
+                _prepared.saved_image_lookup_rows
+                if _prepared is not None
+                else tuple(
                     row
                     for record in records
                     for row in self._saved_image_lookup_rows(
@@ -9645,13 +9709,24 @@ class Database:
                     )
                 ),
             )
-        for artifact in artifacts:
+        for index, artifact in enumerate(artifacts):
             await connection.execute(
                 "INSERT INTO objects VALUES (?, 'artifact', ?, ?)",
-                (artifact.identifier, _json(list(artifact.kind)), operation_id),
+                (
+                    artifact.identifier,
+                    _json(list(artifact.kind))
+                    if _prepared is None
+                    else _prepared.artifact_kinds[index],
+                    operation_id,
+                ),
             )
             if isinstance(artifact, BytesDraft):
-                digest = hashlib.sha256(artifact.content).hexdigest()
+                digest = (
+                    hashlib.sha256(artifact.content).hexdigest()
+                    if _prepared is None
+                    else _prepared.artifact_digests[index]
+                )
+                assert digest is not None
                 size = len(artifact.content)
                 await connection.execute(
                     """
@@ -9668,7 +9743,9 @@ class Database:
                         digest,
                         size,
                         artifact.media_type,
-                        _json(artifact.representation),
+                        _json(artifact.representation)
+                        if _prepared is None
+                        else _prepared.artifact_representations[index],
                     ),
                 )
             elif isinstance(artifact, ExternalFileDraft):
@@ -9679,7 +9756,9 @@ class Database:
                         artifact.sha256,
                         artifact.size,
                         artifact.media_type,
-                        _json(artifact.representation),
+                        _json(artifact.representation)
+                        if _prepared is None
+                        else _prepared.artifact_representations[index],
                         artifact.locator,
                     ),
                 )
@@ -9689,8 +9768,14 @@ class Database:
             await connection.executemany(
                 "INSERT INTO operation_outputs VALUES (?, ?, ?)",
                 (
-                    (operation_id, _json(list(output.name)), output.object_identifier)
-                    for output in outputs
+                    (
+                        operation_id,
+                        _json(list(output.name))
+                        if _prepared is None
+                        else _prepared.output_names[index],
+                        output.object_identifier,
+                    )
+                    for index, output in enumerate(outputs)
                 ),
             )
         if records or artifacts or outputs:
@@ -9759,9 +9844,18 @@ class Database:
         outputs: Sequence[NamedOutput],
         checkpoint_result: JsonValue,
         inputs: Sequence[NamedInput] = (),
+        _prepared: checkpoint_publication.PreparedCheckpointPublication | None = None,
     ) -> None:
         """Publish immutable partial evidence while a fenced work attempt remains active."""
 
+        if _prepared is None:
+            _prepared = self._prepare_checkpoint_publication(
+                records=records,
+                artifacts=artifacts,
+                outputs=outputs,
+                inputs=inputs,
+                checkpoint_result=checkpoint_result,
+            )
         async with self._connections.writer() as connection:
             now_utc_ns = utc_now_ns()
             attempt, _ = await self._require_active_lease(
@@ -9779,12 +9873,14 @@ class Database:
                 lease_token=lease_token,
                 worker_identifier=worker_identifier,
             )
-            for operation_input in inputs:
+            for index, operation_input in enumerate(inputs):
                 await connection.execute(
                     "INSERT OR IGNORE INTO operation_inputs VALUES (?, ?, ?)",
                     (
                         operation_id,
-                        _json(list(operation_input.name)),
+                        _json(list(operation_input.name))
+                        if _prepared is None
+                        else _prepared.input_names[index],
                         operation_input.object_identifier,
                     ),
                 )
@@ -9794,6 +9890,7 @@ class Database:
                 records=records,
                 artifacts=artifacts,
                 outputs=outputs,
+                _prepared=_prepared,
             )
             await connection.execute(
                 """
@@ -9801,7 +9898,10 @@ class Database:
                 SET result_json = ?
                 WHERE id = ? AND state = 'started'
                 """,
-                (_json(checkpoint_result), operation_id),
+                (
+                    _json(checkpoint_result) if _prepared is None else _prepared.checkpoint_result,
+                    operation_id,
+                ),
             )
             if await connection.changes() != 1:
                 raise RuntimeError("Operation was not in started state")
@@ -9812,7 +9912,7 @@ class Database:
                 WHERE id = ? AND lease_token = ? AND lease_owner = ?
                 """,
                 (
-                    _json(checkpoint_result),
+                    _json(checkpoint_result) if _prepared is None else _prepared.checkpoint_result,
                     work_item_identifier,
                     lease_token,
                     worker_identifier,
