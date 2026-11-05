@@ -199,7 +199,7 @@ from carl.core.work_dispatch import (
 )
 from carl.core.work_progress import ProgressDrainResult, ProgressReconcilePage
 from carl.core.worker import FollowOnWork
-from carl.io import fair_eligibility, fair_gate, stage_claim
+from carl.io import fair_eligibility, fair_gate, lease_fences_native, stage_claim
 from carl.io import fair_scheduling as fair_sql
 from carl.io import scheduler_activity as scheduler_sql
 from carl.io import work_progress as progress_sql
@@ -3045,22 +3045,11 @@ class Database:
 
     @staticmethod
     async def _stage_execution_owned(connection: AsyncConnection, lease: StageLease) -> bool:
-        cursor = await connection.execute(
-            """
-            SELECT 1 FROM work_stages WHERE id = ? AND state = 'running'
-              AND token = ? AND execution = ? AND worker_identifier = ?
-              AND coordination_scope = ? AND definition_json = ?
-            """,
-            (
-                lease.definition.identifier,
-                lease.token,
-                lease.execution,
-                lease.work_lease.worker_identifier,
-                lease.coordination_scope,
-                lease.definition.model_dump_json(),
-            ),
+        return await connection.async_run(
+            lease_fences_native.stage_execution_owned,
+            cast("apsw.Connection", cast(object, connection)),
+            lease,
         )
-        return await cursor.fetchone() is not None
 
     async def validate_stage(self, lease: StageLease, *, now_utc_ns: int) -> bool:
         """Validate all publication fences, joining an existing writer transaction."""
@@ -3068,17 +3057,17 @@ class Database:
         if now_utc_ns < 0:
             raise ValueError("Stage validation time must be nonnegative")
         async with self._connections.reader() as connection:
-            if not await self._stage_execution_owned(connection, lease):
-                return False
-            cursor = await connection.execute(
-                "SELECT lease_expires_at_utc_ns FROM work_stages WHERE id = ?",
-                (lease.definition.identifier,),
-            )
-            row = await cursor.fetchone()
-            assert row is not None
-            if _integer(row[0]) <= now_utc_ns:
-                return False
-            if lease.definition.resident_session_identifier is not None:
+            native = cast("apsw.Connection", cast(object, connection))
+            if lease.definition.resident_session_identifier is None:
+                if not await connection.async_run(
+                    lease_fences_native.publication_fences, native, lease, now_utc_ns
+                ):
+                    return False
+            else:
+                if not await connection.async_run(
+                    lease_fences_native.owned_execution, native, lease, now_utc_ns
+                ):
+                    return False
                 resident = await self._resident_session(
                     connection, lease.definition.resident_session_identifier
                 )
@@ -3093,32 +3082,10 @@ class Database:
                     or not await self.validate_resident_session(resident, now_utc_ns=now_utc_ns)
                 ):
                     return False
-            try:
-                attempt, _ = await self._require_active_lease(
-                    connection,
-                    work_item_identifier=lease.definition.work_item_identifier,
-                    lease_token=lease.token,
-                    worker_identifier=lease.work_lease.worker_identifier,
-                    now_utc_ns=now_utc_ns,
-                )
-                if attempt != lease.work_lease.attempt:
+                if not await connection.async_run(
+                    lease_fences_native.work_operation, native, lease, now_utc_ns
+                ):
                     return False
-                await self._require_bound_operation(
-                    connection,
-                    operation_id=lease.definition.operation_identifier,
-                    work_item_identifier=lease.definition.work_item_identifier,
-                    attempt=attempt,
-                    lease_token=lease.token,
-                    worker_identifier=lease.work_lease.worker_identifier,
-                )
-            except (LeaseLostError, WorkCancellationRequestedError):
-                return False
-            cursor = await connection.execute(
-                "SELECT 1 FROM operations WHERE id = ? AND state = 'started'",
-                (lease.definition.operation_identifier,),
-            )
-            if await cursor.fetchone() is None:
-                return False
             if lease.resource_lease is not None and not await self.validate_resource_permit(
                 token=lease.token, owner=lease.resource_lease.owner, now_utc_ns=now_utc_ns
             ):
@@ -7026,19 +6993,11 @@ class Database:
     async def _has_cancelled_work_dependencies(
         connection: AsyncConnection, work_item_identifier: str
     ) -> bool:
-        cursor = await connection.execute(
-            """
-            WITH RECURSIVE descendants(id) AS (
-                SELECT child_work_item_id FROM work_dependencies WHERE parent_work_item_id=?
-                UNION
-                SELECT dependency.child_work_item_id FROM work_dependencies AS dependency
-                JOIN descendants ON dependency.parent_work_item_id=descendants.id
-            ) SELECT 1 FROM descendants JOIN work_items AS work ON work.id=descendants.id
-              WHERE work.state IN ('cancelled','cancelling') LIMIT 1
-            """,
-            (work_item_identifier,),
+        return await connection.async_run(
+            lease_fences_native.has_cancelled_work_dependencies,
+            cast("apsw.Connection", cast(object, connection)),
+            work_item_identifier,
         )
-        return await cursor.fetchone() is not None
 
     async def _clear_cancelled_cooldowns(
         self, connection: AsyncConnection, now_utc_ns: int
@@ -9198,27 +9157,19 @@ class Database:
         worker_identifier: str,
         now_utc_ns: int,
     ) -> tuple[int, int]:
-        cancellation = await connection.execute(
-            "SELECT 1 FROM work_items WHERE id=? AND state='cancelling' AND lease_token=? AND lease_owner=?",
-            (work_item_identifier, lease_token, worker_identifier),
+        result = await connection.async_run(
+            lease_fences_native.active_lease,
+            cast("apsw.Connection", cast(object, connection)),
+            work=work_item_identifier,
+            token=lease_token,
+            worker=worker_identifier,
+            now=now_utc_ns,
         )
-        if await cancellation.fetchone() is not None:
+        if result is lease_fences_native.LeaseFenceFailure.CANCELLED:
             raise WorkCancellationRequestedError(work_item_identifier)
-        cursor = await connection.execute(
-            """
-            SELECT attempt, lease_expires_at_utc_ns
-            FROM work_items
-            WHERE id = ? AND state = 'leased' AND lease_token = ?
-              AND lease_owner = ? AND lease_expires_at_utc_ns > ?
-            """,
-            (work_item_identifier, lease_token, worker_identifier, now_utc_ns),
-        )
-        row = await cursor.fetchone()
-        if row is None:
+        if result is lease_fences_native.LeaseFenceFailure.MISSING:
             raise LeaseLostError("The work lease is missing, expired, or owned by another worker")
-        if await self._has_cancelled_work_dependencies(connection, work_item_identifier):
-            raise WorkCancellationRequestedError(work_item_identifier)
-        return _integer(row[0]), _integer(row[1])
+        return result
 
     async def bind_facebook_search_route(
         self,
@@ -9652,21 +9603,15 @@ class Database:
         lease_token: str,
         worker_identifier: str,
     ) -> None:
-        cursor = await connection.execute(
-            """
-            SELECT 1 FROM work_operations
-            WHERE operation_id = ? AND work_item_id = ? AND attempt = ?
-              AND lease_token = ? AND worker_identifier = ?
-            """,
-            (
-                operation_id,
-                work_item_identifier,
-                attempt,
-                lease_token,
-                worker_identifier,
-            ),
-        )
-        if await cursor.fetchone() is None:
+        if not await connection.async_run(
+            lease_fences_native.bound_operation,
+            cast("apsw.Connection", cast(object, connection)),
+            operation=operation_id,
+            work=work_item_identifier,
+            attempt=attempt,
+            token=lease_token,
+            worker=worker_identifier,
+        ):
             raise LeaseLostError("The operation is not bound to this leased work attempt")
 
     async def _publish_operation_objects(
