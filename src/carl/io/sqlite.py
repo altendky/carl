@@ -10478,14 +10478,16 @@ class Database:
         ):
             raise ValueError("Item acquisition retry budget bounds are invalid")
         async with self._connections.reader() as connection:
+            # Start from this work's attempt range, rather than scanning every
+            # retained acquisition before testing its owning work operation.
             cursor = await connection.execute(
                 """
                 SELECT acquisition.id
                 FROM work_operations AS owner
-                JOIN work_items AS work ON work.id = owner.work_item_id
-                JOIN objects AS acquisition
+                CROSS JOIN work_items AS work ON work.id = owner.work_item_id
+                CROSS JOIN objects AS acquisition INDEXED BY objects_operation_kind
                   ON acquisition.created_by_operation_id = owner.operation_id
-                JOIN records AS record ON record.object_id = acquisition.id
+                CROSS JOIN records AS record ON record.object_id = acquisition.id
                 WHERE owner.work_item_id = ?
                   AND work.kind_parts_json = '["carl","ebay","collect","item"]'
                   AND owner.attempt > ? AND owner.attempt < ?
