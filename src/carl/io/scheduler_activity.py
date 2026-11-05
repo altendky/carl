@@ -220,27 +220,16 @@ async def rollup(
 async def close_wait(
     connection: AsyncConnection, scope: str, work: str, now: int, *, admitted: bool = False
 ) -> None:
-    row = await (
-        await connection.execute(
-            "SELECT reason,started_ns,last_seen_ns,expires_ns FROM scheduler_waits WHERE scope=? AND work_id=?",
-            (scope, work),
-        )
-    ).fetchone()
-    if row is None:
-        return
-    if row[0] == "resource":
-        duration = now - cast(int, row[1])
-        await rollup(
-            connection,
-            scope,
-            now,
-            "observed_resource_wait",
-            duration=duration,
-            method="observed_lower_bound",
-            censored=not admitted or cast(int, row[3]) < now or duration < 0,
-        )
-    await connection.execute(
-        "DELETE FROM scheduler_waits WHERE scope=? AND work_id=?", (scope, work)
+    await connection.async_run(
+        scheduler_activity_native.close_wait,
+        cast("Connection", cast(object, connection)),
+        scope,
+        work,
+        now,
+        admitted=admitted,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
     )
 
 
@@ -377,58 +366,19 @@ async def observe(
 async def claimed(
     connection: AsyncConnection, *, stage: str, execution: int, scope: str, work: str, now: int
 ) -> None:
-    await close_wait(connection, scope, work, now, admitted=True)
-    others = await (
-        await connection.execute(
-            "SELECT scope FROM scheduler_waits WHERE work_id=? LIMIT 32", (work,)
-        )
-    ).fetchall()
-    for other in others:
-        await close_wait(connection, str(other[0]), work, now)
-    await connection.execute(
-        "INSERT OR IGNORE INTO scheduler_executions(stage_id,execution,scope,work_id,started_ns) VALUES(?,?,?,?,?)",
-        (stage, execution, scope, work, now),
+    await connection.async_run(
+        scheduler_activity_native.claimed,
+        cast("Connection", cast(object, connection)),
+        stage=stage,
+        execution=execution,
+        scope=scope,
+        work=work,
+        now=now,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
+        sample_row_cap=SAMPLE_ROW_CAP,
     )
-    if not await connection.changes():
-        return
-    await rollup(connection, scope, now, "admissions")
-    ready = await (
-        await connection.execute(
-            "SELECT ready_since_utc_ns FROM fair_ready WHERE work_item_id=?", (work,)
-        )
-    ).fetchone()
-    if ready is not None:
-        duration = now - cast(int, ready[0])
-        await rollup(
-            connection,
-            scope,
-            now,
-            "queue_delay",
-            duration=duration,
-            method="utc_estimate",
-            censored=duration < 0,
-        )
-    size = await (
-        await connection.execute("SELECT value FROM scheduler_meta WHERE key='sample_rows'")
-    ).fetchone()
-    if size is not None and cast(int, size[0]) > SAMPLE_ROW_CAP:
-        await connection.execute(
-            "DELETE FROM scheduler_executions WHERE (stage_id,execution) IN (SELECT stage_id,execution FROM scheduler_executions WHERE ended_ns IS NOT NULL ORDER BY ended_ns,stage_id,execution LIMIT 32)"
-        )
-        size = await (
-            await connection.execute("SELECT value FROM scheduler_meta WHERE key='sample_rows'")
-        ).fetchone()
-        if size is not None and cast(int, size[0]) > SAMPLE_ROW_CAP:
-            await connection.execute(
-                "DELETE FROM scheduler_executions WHERE (stage_id,execution) IN (SELECT stage_id,execution FROM scheduler_executions ORDER BY started_ns,stage_id,execution LIMIT 32)"
-            )
-            await connection.execute(
-                "UPDATE scheduler_meta SET value=value+? WHERE key='dropped_samples'",
-                (await connection.changes(),),
-            )
-            await connection.execute(
-                "UPDATE scheduler_meta SET value=max(value,?) WHERE key='active_loss_at'", (now,)
-            )
 
 
 async def after_transition(connection: AsyncConnection, now: int) -> None:

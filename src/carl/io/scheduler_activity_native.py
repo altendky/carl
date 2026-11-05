@@ -71,6 +71,129 @@ def rollup(
         )
 
 
+def close_wait(
+    connection: Connection,
+    scope: str,
+    work: str,
+    now: int,
+    *,
+    admitted: bool = False,
+    minute_ns: int,
+    duration_buckets_ns: tuple[int, ...],
+    rollup_row_cap: int,
+) -> None:
+    row = connection.execute(
+        "SELECT reason,started_ns,last_seen_ns,expires_ns FROM scheduler_waits WHERE scope=? AND work_id=?",
+        (scope, work),
+    ).fetchone()
+    if row is None:
+        return
+    if row[0] == "resource":
+        duration = now - cast(int, row[1])
+        rollup(
+            connection,
+            scope,
+            now,
+            "observed_resource_wait",
+            duration=duration,
+            method="observed_lower_bound",
+            censored=not admitted or cast(int, row[3]) < now or duration < 0,
+            minute_ns=minute_ns,
+            duration_buckets_ns=duration_buckets_ns,
+            rollup_row_cap=rollup_row_cap,
+        )
+    _ = connection.execute("DELETE FROM scheduler_waits WHERE scope=? AND work_id=?", (scope, work))
+
+
+def claimed(
+    connection: Connection,
+    *,
+    stage: str,
+    execution: int,
+    scope: str,
+    work: str,
+    now: int,
+    minute_ns: int,
+    duration_buckets_ns: tuple[int, ...],
+    rollup_row_cap: int,
+    sample_row_cap: int,
+) -> None:
+    close_wait(
+        connection,
+        scope,
+        work,
+        now,
+        admitted=True,
+        minute_ns=minute_ns,
+        duration_buckets_ns=duration_buckets_ns,
+        rollup_row_cap=rollup_row_cap,
+    )
+    others = connection.execute(
+        "SELECT scope FROM scheduler_waits WHERE work_id=? LIMIT 32", (work,)
+    ).fetchall()
+    for other in others:
+        close_wait(
+            connection,
+            str(other[0]),
+            work,
+            now,
+            minute_ns=minute_ns,
+            duration_buckets_ns=duration_buckets_ns,
+            rollup_row_cap=rollup_row_cap,
+        )
+    _ = connection.execute(
+        "INSERT OR IGNORE INTO scheduler_executions(stage_id,execution,scope,work_id,started_ns) VALUES(?,?,?,?,?)",
+        (stage, execution, scope, work, now),
+    )
+    if not connection.changes():
+        return
+    rollup(
+        connection,
+        scope,
+        now,
+        "admissions",
+        minute_ns=minute_ns,
+        duration_buckets_ns=duration_buckets_ns,
+        rollup_row_cap=rollup_row_cap,
+    )
+    ready = connection.execute(
+        "SELECT ready_since_utc_ns FROM fair_ready WHERE work_item_id=?", (work,)
+    ).fetchone()
+    if ready is not None:
+        duration = now - cast(int, ready[0])
+        rollup(
+            connection,
+            scope,
+            now,
+            "queue_delay",
+            duration=duration,
+            method="utc_estimate",
+            censored=duration < 0,
+            minute_ns=minute_ns,
+            duration_buckets_ns=duration_buckets_ns,
+            rollup_row_cap=rollup_row_cap,
+        )
+    size = connection.execute("SELECT value FROM scheduler_meta WHERE key='sample_rows'").fetchone()
+    if size is not None and cast(int, size[0]) > sample_row_cap:
+        _ = connection.execute(
+            "DELETE FROM scheduler_executions WHERE (stage_id,execution) IN (SELECT stage_id,execution FROM scheduler_executions WHERE ended_ns IS NOT NULL ORDER BY ended_ns,stage_id,execution LIMIT 32)"
+        )
+        size = connection.execute(
+            "SELECT value FROM scheduler_meta WHERE key='sample_rows'"
+        ).fetchone()
+        if size is not None and cast(int, size[0]) > sample_row_cap:
+            _ = connection.execute(
+                "DELETE FROM scheduler_executions WHERE (stage_id,execution) IN (SELECT stage_id,execution FROM scheduler_executions ORDER BY started_ns,stage_id,execution LIMIT 32)"
+            )
+            _ = connection.execute(
+                "UPDATE scheduler_meta SET value=value+? WHERE key='dropped_samples'",
+                (connection.changes(),),
+            )
+            _ = connection.execute(
+                "UPDATE scheduler_meta SET value=max(value,?) WHERE key='active_loss_at'", (now,)
+            )
+
+
 def after_transition(connection: Connection, now: int, *, minute_ns: int) -> None:
     """End a censored interval only after potentially missing executions stop."""
     row = connection.execute(

@@ -69,9 +69,6 @@ class StageExecution:
             await self._publish_children(outcome)
             return
         if isinstance(outcome, WaitWork):
-            await self.manager.database.prepare_stage_progress_wait(
-                self.lease, outcome, now_utc_ns=self.manager.utc_now_ns()
-            )
             await self.suspend(
                 outcome,
                 records=outcome.records,
