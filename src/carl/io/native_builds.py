@@ -298,7 +298,15 @@ async def run_native_build_command(
             uncertain = False
             # Keep duplicates before entering native code; cleanup uncertainty
             # must retain reservations even if dup later becomes impossible.
-            descriptors = _duplicate((cpu_fd, workflow_lock_fd, phase))
+            execution_owner = manager.execution_owner_descriptor
+            descriptors = _duplicate(
+                (cpu_fd, workflow_lock_fd, phase)
+                + (
+                    ()
+                    if execution_owner is None or execution_owner == cpu_fd
+                    else (execution_owner,)
+                )
+            )
             try:
                 try:
                     process = await NativeBuildProcess.start(

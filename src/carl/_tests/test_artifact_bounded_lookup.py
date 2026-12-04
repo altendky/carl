@@ -61,9 +61,8 @@ async def test_bounded_lookup_has_one_metadata_query_and_only_reads_inline_when_
                 counting = False
                 connection.set_exec_trace(None)
         assert len(statements) == (1 if external else 2)
-        # Nested reader ownership adds one in_transaction property lookup.
-        # The metadata/content queries themselves use two/four handoffs.
-        assert handoffs == 1 + (2 if external else 4)
+        # Nested snapshot inspection and all metadata/content SQL share one callback.
+        assert handoffs == 1
         assert "length(content.inline_bytes)" in statements[0]
         assert "UNION ALL" in statements[0]
         if not external:

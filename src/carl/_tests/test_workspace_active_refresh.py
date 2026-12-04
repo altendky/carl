@@ -7,9 +7,11 @@ from pathlib import Path
 
 import pytest
 
+from carl._tests.test_logical_execution_storage import _begin
 from carl.core.json import encode_json
 from carl.core.models import JsonValue
 from carl.core.work import WorkState
+from carl.io.logical_execution_storage import LogicalExecutionStorage
 from carl.io.sqlite import Database
 
 pytestmark = pytest.mark.anyio
@@ -109,6 +111,19 @@ async def test_active_refresh_lookup_excludes_unrelated_and_inactive_work(tmp_pa
         await _seed(database, "other-kind", kind=("carl", "facebook", "work", "collect_search"))
         await _seed(database, "other-marketplace", marketplace="unrecognized")
         await _seed(database, "other-requester", requester_kind=("carl", "mcp", "create_search"))
+        assert await database.active_workspace_track_refresh("workspace", "track") is None
+
+
+async def test_active_refresh_lookup_excludes_cancel_requested_logical_attempt(
+    tmp_path: Path,
+) -> None:
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        await _seed(database, "work")
+        store = LogicalExecutionStorage(database._connections)
+        await store.activate_owner("owner", 1)
+        _ = await _begin(store)
+        assert await database.active_workspace_track_refresh("workspace", "track") is not None
+        assert await store.request_cancellation("work")
         assert await database.active_workspace_track_refresh("workspace", "track") is None
 
 

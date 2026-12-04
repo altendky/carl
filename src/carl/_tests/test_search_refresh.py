@@ -15,7 +15,6 @@ from carl.core.facebook_search import (
     SearchTraversalPolicy,
 )
 from carl.core.facebook_work import (
-    COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     CollectItemPayload,
     SuccessfulItemPageResult,
     collect_item_work,
@@ -120,7 +119,6 @@ async def test_refresh_resumes_retryable_terminal_search_child() -> None:
             "kind": "search_refresh_resumed_transient_search_failure",
             "refresh_work_identifier": "refresh-work",
         },
-        "payload_schema_version": COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     }
 
 
@@ -399,9 +397,11 @@ async def test_request_search_refresh_inherits_request_and_accepts_strategy_over
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("partial_search", (False, True))
 async def test_item_phase_reuses_successful_pages_without_decodo_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    partial_search: bool,
 ) -> None:
     base_identifier = "base-search-run"
     refreshed_identifier = "refreshed-search-run"
@@ -438,6 +438,13 @@ async def test_item_phase_reuses_successful_pages_without_decodo_work(
             "unique_listing_identifiers": ["2", "3"],
         },
     }
+    if partial_search:
+        refreshed_record.update(
+            {
+                "partial_failure": {"kind": "parallel_search_lane_failed"},
+                "search_coverage": {"complete": False},
+            }
+        )
     payload = RefreshSearchPayload.model_validate_json(
         encode_json(
             {
@@ -551,6 +558,18 @@ async def test_item_phase_reuses_successful_pages_without_decodo_work(
         assert outcome.result["reused_successful_item_pages"] == 3
         assert outcome.result["item_collections"] == 0
         assert outcome.result["item_extractions"] == 0
+        assert outcome.result["search_scope_comparison_valid"] is not partial_search
+        assert outcome.result["absent_from_refresh_listing_identifiers"] == (
+            [] if partial_search else ["1"]
+        )
+        assert outcome.result["comparison_warnings"] == (
+            ["partial_search_results"] if partial_search else []
+        )
+        if partial_search:
+            assert outcome.result["search_partial_failure"] == {
+                "kind": "parallel_search_lane_failed"
+            }
+            assert outcome.result["search_coverage"] == {"complete": False}
         assert tuple(input_value.object_identifier for input_value in outcome.inputs[2:]) == (
             "observation-2",
             "observation-3",

@@ -26,6 +26,7 @@ from carl.core.native_routing import (
     NativeRoutingQuery,
 )
 from carl.core.travel import TravelCoordinate
+from carl.io.resource_permits import current_execution_owner_descriptor
 
 MAX_PACKET_BYTES = 65_536
 MAX_PACKET_FDS = 4
@@ -262,6 +263,8 @@ class NativeRoutingProcess:
         ):
             raise ValueError("Native routing requires Linux and bounded process deadlines")
         require_guard_fd(resident_guard_fd)
+        execution_owner = current_execution_owner_descriptor()
+        owner_fds = () if execution_owner is None else (execution_owner,)
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         parent.setblocking(False)
         owner: NativeRoutingProcess | None = None
@@ -278,8 +281,9 @@ class NativeRoutingProcess:
                         str(resident_guard_fd),
                         str(os.getpid()),
                         str(idle_timeout_seconds),
+                        *(str(descriptor) for descriptor in owner_fds),
                     ),
-                    pass_fds=(child.fileno(), resident_guard_fd),
+                    pass_fds=(child.fileno(), resident_guard_fd, *owner_fds),
                     start_new_session=True,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,

@@ -7,7 +7,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
-from typing import cast
+from typing import Annotated, Literal, cast
 
 from pydantic import Field, field_validator, model_validator
 
@@ -15,7 +15,13 @@ from carl.core.facebook_search import SearchStoppingReason
 from carl.core.json import decode_json, encode_json
 from carl.core.listing_identity import LISTING_IDENTIFIER_PATTERN, canonical_listing_url
 from carl.core.models import JsonStringEnumeration, JsonValue, StrictModel
-from carl.core.travel import TravelEstimate, TravelFilters, travel_matches_filters
+from carl.core.travel import (
+    TravelEstimate,
+    TravelFilters,
+    travel_estimate_outside_coverage,
+    travel_matches_filters,
+)
+from carl.core.workspace_price_scope import WorkspacePriceScope
 
 
 class ListingStatus(JsonStringEnumeration):
@@ -298,9 +304,11 @@ class ListComposedSearchRequest(StrictModel):
     maximum_analyses_per_listing: int = Field(default=1, ge=0, le=5)
     maximum_observations_per_listing: int = Field(default=100, ge=100, le=100)
     maximum_candidate_listings_examined: int = Field(default=2_500, ge=1, le=10_000)
+    maximum_travel_refresh_listings: int = Field(default=20, ge=1, le=100)
     page_size: int = Field(default=25, ge=1, le=100)
     cursor: str | None = None
     include_travel: bool = True
+    workspace_price_scope: WorkspacePriceScope | None = None
 
     @model_validator(mode="after")
     def validate_search_runs(self) -> ListComposedSearchRequest:
@@ -319,8 +327,72 @@ class ComposedListingPage(StrictModel):
     older_ancestry_truncated: bool
     examined_candidate_listing_count: int = Field(ge=0, le=10_000)
     candidate_examination_limit_reached: bool
+    travel_estimate_missing_count: int = Field(default=0, ge=0, le=10_000)
+    travel_estimate_unavailable_count: int = Field(default=0, ge=0, le=10_000)
+    travel_refresh_hint: str | None = Field(default=None, min_length=1, max_length=2_000)
+    travel_refresh_listing_identifiers: tuple[
+        Annotated[str, Field(pattern=LISTING_IDENTIFIER_PATTERN)], ...
+    ] = Field(default=(), max_length=100)
+    travel_refresh_listings_truncated: bool = False
+    travel_refresh_next_cursor: str | None = Field(
+        default=None,
+        description="Pass as cursor with the same filters to continue route-refresh suggestions, even when next_cursor is null.",
+    )
     listings: tuple[ComposedListingProjection, ...] = Field(max_length=100)
     next_cursor: str | None
+
+
+def travel_filter_refresh_hint(
+    *, missing_count: int, unavailable_count: int, routing_configured: bool = True
+) -> str | None:
+    """Explain unknown-route exclusions without treating too-far routes as missing."""
+    if missing_count == unavailable_count == 0:
+        return None
+    reason = (
+        "Missing or expired driving estimates were excluded. Listing reads do not compute routes. "
+        if missing_count
+        else "Retained unavailable driving estimates were excluded. Check their unavailable_reason and listing location or routing inputs. "
+    )
+    if not routing_configured:
+        reason += "Configure the routing service before requesting estimates. "
+    if missing_count and unavailable_count:
+        reason += "Some retained estimates are also unavailable; check their unavailable_reason. "
+    if missing_count:
+        reason += (
+            "travel_refresh_listing_identifiers contains bounded route-refresh inputs, "
+            "not eligible review-batch items; scan counts and suggestions can include "
+            "already-reviewed or actively claimed listings. "
+            "Use travel_refresh_next_cursor as cursor with the same filters and a new "
+            "request_identifier to page through further route-refresh inputs. "
+        )
+    return (
+        reason
+        + "Use request_workspace_route_refresh to queue a bounded workspace or batch route refresh. "
+        "Use request_listing_route_refresh with listing_identifier, a new request_identifier, "
+        "and optionally workspace_record_identifier. After worker completion, start a fresh scan "
+        "without an old cursor and use a new acquire_review_batch request_identifier; "
+        "old cursors keep their snapshot and replaying an old request returns its stored batch. "
+        "Set travel.include_unknown=true to include listings without a ready estimate."
+    )
+
+
+def travel_filter_estimate_exclusion(
+    estimate: TravelEstimate | None, filters: TravelFilters
+) -> Literal["missing", "unavailable"] | None:
+    """Diagnose only unknown estimates that an active strict filter excludes."""
+    if not filters.active or filters.include_unknown:
+        return None
+    if travel_estimate_outside_coverage(estimate):
+        return None
+    if estimate is None:
+        return "missing"
+    if (
+        estimate.status != "ready"
+        or estimate.distance_meters is None
+        or estimate.duration_seconds is None
+    ):
+        return "unavailable"
+    return None
 
 
 class ListingObservationCandidate(StrictModel):
@@ -1313,6 +1385,8 @@ def composed_listing_cursor_scope_sha256(
         "maximum_observations_per_listing": request.maximum_observations_per_listing,
         "maximum_candidate_listings_examined": request.maximum_candidate_listings_examined,
     }
+    if request.workspace_price_scope is not None:
+        content["workspace_price_scope"] = request.workspace_price_scope.model_dump(mode="json")
     return hashlib.sha256(encode_json(content).encode("utf-8")).hexdigest()
 
 

@@ -29,6 +29,7 @@ from carl.core.routing import (
     WireproxyShutdownState,
 )
 from carl.io.httpx import RouteConfigurationFailure
+from carl.io.resource_permits import current_execution_owner_descriptor
 
 _MAX_CONFIG_BYTES = 64 * 1024
 _MAX_WIREPROXY_BYTES = 256 * 1024 * 1024
@@ -536,6 +537,7 @@ class WireproxyProcessManager:
             port_reservation.close()
             port_reservation = None
             started_at_utc = _utc_now()
+            execution_owner = current_execution_owner_descriptor()
             try:
                 process = await anyio.open_process(
                     guarded_process_argv,
@@ -543,7 +545,8 @@ class WireproxyProcessManager:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
-                    pass_fds=(device_lock,) if device_lock is not None else (),
+                    pass_fds=(() if device_lock is None else (device_lock,))
+                    + (() if execution_owner is None else (execution_owner,)),
                 )
             except OSError:
                 raise ManagedWireproxyFailure("wireproxy_start_failed") from None

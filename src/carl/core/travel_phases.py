@@ -539,7 +539,8 @@ class _Advance:
                     and value >= 0
                     for value in metric
                 )
-                seconds = configuration.cache_ttl_seconds if valid else 60
+                outside_coverage = metric == "location_outside_coverage"
+                seconds = configuration.cache_ttl_seconds if valid or outside_coverage else 60
                 value = TravelEstimate(
                     status="ready" if valid else "unavailable",
                     provider=configuration.provider,
@@ -551,7 +552,9 @@ class _Advance:
                     estimated_at_utc=datetime.fromtimestamp(
                         self.now / 1_000_000_000, UTC
                     ).isoformat(),
-                    expires_at_utc=datetime.fromtimestamp(
+                    expires_at_utc=None
+                    if outside_coverage
+                    else datetime.fromtimestamp(
                         self.now / 1_000_000_000 + seconds, UTC
                     ).isoformat(),
                     unavailable_reason=None

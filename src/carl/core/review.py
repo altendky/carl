@@ -559,6 +559,7 @@ class SearchRefreshPhase(JsonStringEnumeration):
     STARTING_ITEM_COLLECTION = "starting_item_collection"
     COLLECTING_ITEM_PAGES = "collecting_item_pages"
     EXTRACTING_ITEM_PAGES = "extracting_item_pages"
+    QUEUEING_ROUTES = "queueing_routes"
     STARTING_IMAGE_COLLECTION = "starting_image_collection"
     COLLECTING_IMAGES = "collecting_images"
     EXTRACTING_IMAGES = "extracting_images"
@@ -705,6 +706,8 @@ def search_refresh_phase(
         return SearchRefreshPhase.CANCELLED
     if checkpoint_stage in {None, "collecting_search"}:
         return SearchRefreshPhase.SEARCH
+    if checkpoint_stage == "queueing_routes":
+        return SearchRefreshPhase.QUEUEING_ROUTES
     if checkpoint_stage in {"search_complete", "collecting_items", "extracting_items"}:
         if item_pages.total == 0:
             return SearchRefreshPhase.STARTING_ITEM_COLLECTION

@@ -262,7 +262,7 @@ class ToolResponseStore:
             evictable = next((key for key, entry in self._entries.items() if entry.complete), None)
             if evictable is None:
                 raise ResponseCapacityError(
-                    "Tool was not run: retrieve and acknowledge the pending tool-response pages before requesting more application work."
+                    "Tool was not run: retrieve and acknowledge the pending tool-response pages before requesting more mutations. Read-only tools remain available."
                 )
             del self._entries[evictable]
         self._reservations += 1
@@ -462,10 +462,16 @@ class BudgetedMCPServer(MCPServer[Any]):
                     result_meta=self.response_store.result_meta,
                 )
             return self.response_store.bound(name, result)
+        tool = self._tool_manager.get_tool(name)
+        read_only = (
+            tool is not None
+            and tool.annotations is not None
+            and tool.annotations.read_only_hint is True
+        )
         try:
             with (
                 nullcontext()
-                if name in {"renew_review_claim", "release_review_claim"}
+                if read_only or name in {"renew_review_claim", "release_review_claim"}
                 else self.response_store.admit()
             ):
                 try:

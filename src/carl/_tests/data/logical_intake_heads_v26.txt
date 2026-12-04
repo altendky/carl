@@ -1,0 +1,134 @@
+def _heads(
+    connection: Connection, parameters: dict[str, SQLiteValue], limit: int
+) -> tuple[str, ...]:
+    # Cancellation can retire parked work independently of its old resource lane.
+    selected = [
+        _text(row[0])
+        for row in connection.execute(
+            "SELECT work.id "
+            + _FROM.replace(
+                "FROM work_items AS work",
+                "FROM logical_executions AS cancelled INDEXED BY logical_executions_cancelled JOIN work_items AS work ON work.id=cancelled.work_item_id",
+                1,
+            )
+            + " AND cancelled.state='active' AND cancelled.cancel_requested=1 ORDER BY work.created_at_utc_ns,work.id LIMIT :limit",
+            parameters,
+        )
+    ]
+    if len(selected) == limit:
+        return tuple(selected)
+    original_excluded = cast(list[str], decode_json(_text(parameters["excluded"])))
+    parameters["excluded"] = encode_json([*original_excluded, *selected])
+    group_membership = (
+        _indexed_from("fair_ready_workspace")
+        + " AND ready.active=1 AND ready.workspace_key=workspace.workspace_key AND ready.service_class=workspace.service_class AND ready.lane=workspace.lane"
+    )
+    groups: list[tuple[SQLiteValue, ...]] = []
+    for represented in (False, True):
+        parameters["group_limit"] = limit - len(selected) - len(groups)
+        if parameters["group_limit"] <= 0:
+            break
+        membership = "IN" if represented else "NOT IN"
+        groups.extend(
+            connection.execute(
+                f"""SELECT workspace.lane,workspace.service_class,workspace.workspace_key
+            FROM fair_workspace_service AS workspace INDEXED BY fair_workspace_intake_turn
+            WHERE workspace.scope=:scope AND workspace.ready_count>0
+              AND json_array(workspace.lane,workspace.service_class,workspace.workspace_key) {membership}(SELECT value FROM json_each(:represented_workspaces))
+              AND EXISTS(SELECT 1 {group_membership})
+            ORDER BY workspace.sequence,workspace.workspace_key,workspace.lane,workspace.service_class LIMIT :group_limit""",
+                parameters,
+            ).fetchall()
+        )
+    if not groups:
+        return tuple(selected)
+    queues: dict[tuple[str, str, str], deque[str]] = {}
+    exhausted: set[tuple[str, str, str]] = set()
+    root_membership = (
+        _indexed_from("fair_ready_group")
+        + " AND ready.active=1 AND ready.root_request_identifier=root.root_request_identifier AND ready.lane=root.lane"
+    )
+
+    def roots(group: tuple[str, str, str]) -> deque[str]:
+        parameters.update(lane=group[0], service=group[1], workspace=group[2])
+        result: list[str] = []
+        maximum = max(1, (limit - len(selected) + len(groups) - 1) // len(groups))
+        for represented in (False, True):
+            parameters["root_limit"] = maximum - len(result)
+            if parameters["root_limit"] <= 0:
+                break
+            membership = "IN" if represented else "NOT IN"
+            result.extend(
+                _text(row[0])
+                for row in connection.execute(
+                    f"""SELECT root.root_request_identifier
+                FROM fair_root_service AS root INDEXED BY fair_root_ready_turn
+                WHERE root.scope=:scope AND root.lane=:lane AND root.service_class=:service AND root.workspace_key=:workspace AND root.ready_count>0
+                  AND json_array(root.lane,root.root_request_identifier) {membership}(SELECT value FROM json_each(:represented_roots))
+                  AND EXISTS(SELECT 1 {root_membership})
+                ORDER BY root.sequence,root.root_request_identifier LIMIT :root_limit""",
+                    parameters,
+                )
+            )
+        return deque(result)
+
+    while len(selected) < limit:
+        progress = False
+        for group_row in groups:
+            group = (_text(group_row[0]), _text(group_row[1]), _text(group_row[2]))
+            if group in exhausted:
+                continue
+            queue = queues.setdefault(group, deque())
+            if not queue:
+                queue.extend(roots(group))
+                if not queue:
+                    exhausted.add(group)
+                    continue
+            parameters.update(lane=group[0], service=group[1], workspace=group[2])
+            while queue:
+                root = queue.popleft()
+                parameters["root"] = root
+                age_from = (
+                    _indexed_from("fair_ready_age")
+                    + " AND ready.active=1 AND ready.root_request_identifier=:root AND ready.lane=:lane AND ready.ready_since_utc_ns<=:aged"
+                )
+                row = connection.execute(
+                    "SELECT work.id "
+                    + age_from
+                    + " ORDER BY ready.ready_since_utc_ns,ready.work_item_id LIMIT 1",
+                    parameters,
+                ).fetchone()
+                if row is None:
+                    priority_from = (
+                        _indexed_from("fair_ready_priority")
+                        + " AND ready.active=1 AND ready.root_request_identifier=:root AND ready.lane=:lane"
+                    )
+                    row = connection.execute(
+                        "SELECT work.id "
+                        + priority_from
+                        + " ORDER BY ready.priority DESC,ready.available_at_utc_ns,ready.created_at_utc_ns,ready.work_item_id LIMIT 1",
+                        parameters,
+                    ).fetchone()
+                if row is None:
+                    continue
+                selected.append(_text(row[0]))
+                parameters["excluded"] = encode_json([*original_excluded, *selected])
+                queue.append(root)
+                progress = True
+                break
+            if len(selected) == limit:
+                break
+        if not progress:
+            # A bounded root page can drain before another workspace uses its
+            # share. Fetch further heads before declaring the whole inbox idle.
+            for group_row in groups:
+                group = (_text(group_row[0]), _text(group_row[1]), _text(group_row[2]))
+                if group not in exhausted:
+                    queues[group].extend(roots(group))
+                    if queues[group]:
+                        progress = True
+                    else:
+                        exhausted.add(group)
+            if not progress:
+                break
+    return tuple(selected)

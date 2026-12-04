@@ -1269,6 +1269,87 @@
               "minimum": 1,
               "title": "Scanned Page Count",
               "type": "integer"
+            },
+            "has_more": {
+              "default": false,
+              "description": "More workspace candidates remain; continue with next_cursor even when this batch is empty.",
+              "title": "Has More",
+              "type": "boolean"
+            },
+            "scan_stop_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "batch_full",
+                    "scan_limit",
+                    "exhausted"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scan Stop Reason"
+            },
+            "travel_estimate_missing_count": {
+              "default": 0,
+              "description": "Missing or expired routes among scanned status/price-matching candidates before review-state and claim filtering; can include reviewed or claimed listings. Not a workspace-wide total or eligible-item count.",
+              "minimum": 0,
+              "title": "Travel Estimate Missing Count",
+              "type": "integer"
+            },
+            "travel_estimate_unavailable_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Travel Estimate Unavailable Count",
+              "type": "integer"
+            },
+            "route_refresh_required": {
+              "default": false,
+              "title": "Route Refresh Required",
+              "type": "boolean"
+            },
+            "travel_refresh_hint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Travel Refresh Hint"
+            },
+            "travel_refresh_listing_identifiers": {
+              "default": [],
+              "items": {
+                "pattern": "^(?:[0-9]+|ebay:[0-9]{9,15})$",
+                "type": "string"
+              },
+              "maxItems": 100,
+              "title": "Travel Refresh Listing Identifiers",
+              "type": "array"
+            },
+            "travel_refresh_listings_truncated": {
+              "default": false,
+              "title": "Travel Refresh Listings Truncated",
+              "type": "boolean"
+            },
+            "travel_refresh_next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Continue route-refresh suggestions with acquire_review_batch.cursor and a new request_identifier, preserving travel filters; independent of whether review items remain.",
+              "title": "Travel Refresh Next Cursor"
             }
           },
           "required": [
@@ -1297,6 +1378,12 @@
                   "type": "null"
                 }
               ]
+            },
+            "has_more": {
+              "default": false,
+              "description": "More workspace candidates remain; continue using batch.next_cursor.",
+              "title": "Has More",
+              "type": "boolean"
             }
           },
           "required": [
@@ -1373,6 +1460,7 @@
                   "type": "null"
                 }
               ],
+              "default": null,
               "title": "Prior Review Record Identifier"
             },
             "prior_disposition": {
@@ -1383,13 +1471,16 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "default": null
             },
             "prior_note_available": {
+              "default": false,
               "title": "Prior Note Available",
               "type": "boolean"
             },
             "changed_components": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/ProjectionRevisionComponent"
               },
@@ -1397,6 +1488,7 @@
               "type": "array"
             },
             "scalar_fields_changed": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/ScalarFieldName"
               },
@@ -1404,19 +1496,14 @@
               "type": "array"
             },
             "scalar_comparison_available": {
+              "default": false,
               "title": "Scalar Comparison Available",
               "type": "boolean"
             }
           },
           "required": [
             "projection",
-            "review_state",
-            "prior_review_record_identifier",
-            "prior_disposition",
-            "prior_note_available",
-            "changed_components",
-            "scalar_fields_changed",
-            "scalar_comparison_available"
+            "review_state"
           ],
           "title": "ReviewBatchItemSummary",
           "type": "object"
@@ -1463,6 +1550,7 @@
               "type": "array"
             },
             "has_more": {
+              "description": "More items remain in this frozen batch; workspace_has_more describes subsequent workspace batches.",
               "title": "Has More",
               "type": "boolean"
             },
@@ -1493,6 +1581,85 @@
               "minimum": 1,
               "title": "Scanned Page Count",
               "type": "integer"
+            },
+            "workspace_has_more": {
+              "default": false,
+              "title": "Workspace Has More",
+              "type": "boolean"
+            },
+            "scan_stop_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "batch_full",
+                    "scan_limit",
+                    "exhausted"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scan Stop Reason"
+            },
+            "travel_estimate_missing_count": {
+              "default": 0,
+              "description": "Missing or expired routes among scanned status/price-matching candidates before review-state and claim filtering, including zero; can include reviewed or claimed listings. Not a workspace-wide total or eligible-item count.",
+              "minimum": 0,
+              "title": "Travel Estimate Missing Count",
+              "type": "integer"
+            },
+            "travel_estimate_unavailable_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Travel Estimate Unavailable Count",
+              "type": "integer"
+            },
+            "route_refresh_required": {
+              "default": false,
+              "title": "Route Refresh Required",
+              "type": "boolean"
+            },
+            "travel_refresh_hint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Travel Refresh Hint"
+            },
+            "travel_refresh_listing_identifiers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 100,
+              "title": "Travel Refresh Listing Identifiers",
+              "type": "array"
+            },
+            "travel_refresh_listings_truncated": {
+              "default": false,
+              "title": "Travel Refresh Listings Truncated",
+              "type": "boolean"
+            },
+            "travel_refresh_next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Durable route-refresh continuation; pass as acquire_review_batch.cursor with the same travel filters and a new request_identifier.",
+              "title": "Travel Refresh Next Cursor"
             },
             "status_counts": {
               "additionalProperties": {
@@ -1568,28 +1735,36 @@
               "$ref": "#/$defs/ListingStatus"
             },
             "title": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "price": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "location": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "condition": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "shipping": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "last_sale": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "description_available": {
+              "default": false,
               "title": "Description Available",
               "type": "boolean"
             },
             "seller_available": {
+              "default": false,
               "title": "Seller Available",
               "type": "boolean"
             },
@@ -1602,6 +1777,7 @@
                   "type": "null"
                 }
               ],
+              "default": null,
               "title": "Referenced Image Count"
             },
             "saved_image_count": {
@@ -1613,13 +1789,16 @@
                   "type": "null"
                 }
               ],
+              "default": null,
               "title": "Saved Image Count"
             },
             "analysis_available": {
+              "default": false,
               "title": "Analysis Available",
               "type": "boolean"
             },
             "warning_count": {
+              "default": 0,
               "minimum": 0,
               "title": "Warning Count",
               "type": "integer"
@@ -1635,7 +1814,7 @@
             "route_estimate": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/TravelEstimate"
+                  "$ref": "#/$defs/ReviewBatchRouteSummary"
                 },
                 {
                   "type": "null"
@@ -1649,21 +1828,64 @@
             "canonical_source_url",
             "as_of_completion_sequence",
             "projection_revision",
-            "status",
-            "title",
-            "price",
-            "location",
-            "condition",
-            "shipping",
-            "last_sale",
-            "description_available",
-            "seller_available",
-            "referenced_image_count",
-            "saved_image_count",
-            "analysis_available",
-            "warning_count"
+            "status"
           ],
           "title": "ReviewBatchProjectionSummary",
+          "type": "object"
+        },
+        "ReviewBatchRouteSummary": {
+          "additionalProperties": false,
+          "description": "Browsing metrics; the frozen batch item retains full route provenance.",
+          "properties": {
+            "status": {
+              "enum": [
+                "ready",
+                "unavailable"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "distance_meters": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Distance Meters"
+            },
+            "duration_seconds": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Duration Seconds"
+            },
+            "unavailable_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Unavailable Reason"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "title": "ReviewBatchRouteSummary",
           "type": "object"
         },
         "ReviewClaimLease": {
@@ -2106,7 +2328,7 @@
   },
   {
     "name": "activate_travel_dataset",
-    "description": "Verify an installed dataset and atomically select it in private config; supports rollback without rebuilding.",
+    "description": "Queue verification and activation of an exact installed dataset, then wait for the execution worker; never rebuilds.",
     "inputSchema": {
       "type": "object",
       "$defs": {
@@ -4987,7 +5209,7 @@
   },
   {
     "name": "create_review_workset",
-    "description": "Create a reusable static listing group; worksets may overlap.",
+    "description": "Create a workset with a compact membership-count receipt; compact=false returns IDs.",
     "inputSchema": {
       "type": "object",
       "$defs": {
@@ -5026,6 +5248,11 @@
       "properties": {
         "request": {
           "$ref": "#/$defs/CreateReviewWorksetRequest"
+        },
+        "compact": {
+          "default": true,
+          "title": "Compact",
+          "type": "boolean"
         }
       },
       "required": [
@@ -5040,6 +5267,9 @@
           "properties": {
             "result": {
               "anyOf": [
+                {
+                  "$ref": "#/$defs/ReviewWorksetSummary"
+                },
                 {
                   "$ref": "#/$defs/ReviewWorkset"
                 },
@@ -5242,6 +5472,46 @@
             "current_record_identifier"
           ],
           "title": "ReviewWorksetConflict",
+          "type": "object"
+        },
+        "ReviewWorksetSummary": {
+          "additionalProperties": false,
+          "properties": {
+            "record_identifier": {
+              "minLength": 1,
+              "title": "Record Identifier",
+              "type": "string"
+            },
+            "workset_identifier": {
+              "minLength": 1,
+              "title": "Workset Identifier",
+              "type": "string"
+            },
+            "name": {
+              "minLength": 1,
+              "title": "Name",
+              "type": "string"
+            },
+            "version": {
+              "minimum": 1,
+              "title": "Version",
+              "type": "integer"
+            },
+            "member_count": {
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Member Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "record_identifier",
+            "workset_identifier",
+            "name",
+            "version",
+            "member_count"
+          ],
+          "title": "ReviewWorksetSummary",
           "type": "object"
         },
         "CarlResponsePage_JsonValue": {}
@@ -8960,25 +9230,25 @@
               "items": {
                 "$ref": "#/$defs/WorkKindActivity"
               },
+              "maxItems": 32,
               "title": "Work Kinds",
-              "type": "array",
-              "maxItems": 32
+              "type": "array"
             },
             "active_work": {
               "items": {
                 "$ref": "#/$defs/BoundedWorkActivity"
               },
+              "maxItems": 100,
               "title": "Active Work",
-              "type": "array",
-              "maxItems": 100
+              "type": "array"
             },
             "recent_terminal_work": {
               "items": {
                 "$ref": "#/$defs/BoundedWorkActivity"
               },
+              "maxItems": 100,
               "title": "Recent Terminal Work",
-              "type": "array",
-              "maxItems": 100
+              "type": "array"
             },
             "network": {
               "$ref": "#/$defs/NetworkActivityCounts"
@@ -8987,29 +9257,26 @@
               "items": {
                 "$ref": "#/$defs/NetworkPathActivity"
               },
+              "maxItems": 16,
               "title": "Network Paths",
-              "type": "array",
-              "maxItems": 16
+              "type": "array"
             },
             "active_network": {
               "items": {
                 "$ref": "#/$defs/ActiveNetworkActivity"
               },
+              "maxItems": 100,
               "title": "Active Network",
-              "type": "array",
-              "maxItems": 100
+              "type": "array"
             },
             "database_processes": {
               "default": [],
               "items": {
                 "$ref": "#/$defs/DatabaseProcessActivity"
               },
+              "maxItems": 8,
               "title": "Database Processes",
-              "type": "array",
-              "maxItems": 8
-            },
-            "connectivity": {
-              "$ref": "#/$defs/NetworkConnectivityActivity"
+              "type": "array"
             },
             "database_process_count": {
               "anyOf": [
@@ -9029,6 +9296,35 @@
               "minimum": 0,
               "title": "Process Omitted Count",
               "type": "integer"
+            },
+            "execution_owner_active": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Execution Owner Active"
+            },
+            "execution_recovery_required": {
+              "default": false,
+              "title": "Execution Recovery Required",
+              "type": "boolean"
+            },
+            "execution_status_hint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Execution Status Hint"
             },
             "work_kind_groups_omitted": {
               "anyOf": [
@@ -9104,6 +9400,9 @@
               ],
               "default": null,
               "title": "Active Network Omitted"
+            },
+            "connectivity": {
+              "$ref": "#/$defs/NetworkConnectivityActivity"
             },
             "scheduler": {
               "anyOf": [
@@ -9240,33 +9539,33 @@
           "additionalProperties": false,
           "properties": {
             "identifier": {
+              "maxLength": 160,
               "title": "Identifier",
-              "type": "string",
-              "maxLength": 160
+              "type": "string"
             },
             "kind": {
               "items": {
                 "$ref": "#/$defs/ActivityLabelPart"
               },
+              "maxItems": 8,
               "title": "Kind",
-              "type": "array",
-              "maxItems": 8
+              "type": "array"
             },
             "path": {
               "items": {
                 "$ref": "#/$defs/ActivityLabelPart"
               },
+              "maxItems": 8,
               "title": "Path",
-              "type": "array",
-              "maxItems": 8
+              "type": "array"
             },
             "state": {
               "$ref": "#/$defs/NetworkActivityState"
             },
             "session_identifier": {
+              "maxLength": 160,
               "title": "Session Identifier",
-              "type": "string",
-              "maxLength": 160
+              "type": "string"
             },
             "ordinal": {
               "title": "Ordinal",
@@ -9333,6 +9632,148 @@
           "title": "ActiveNetworkActivity",
           "type": "object"
         },
+        "ActivityLabelPart": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "BoundedWorkActivity": {
+          "additionalProperties": false,
+          "description": "Activity-monitor labels without changing explicit workspace progress.",
+          "properties": {
+            "identifier": {
+              "maxLength": 160,
+              "title": "Identifier",
+              "type": "string"
+            },
+            "kind": {
+              "items": {
+                "$ref": "#/$defs/ActivityLabelPart"
+              },
+              "maxItems": 8,
+              "title": "Kind",
+              "type": "array"
+            },
+            "state": {
+              "$ref": "#/$defs/WorkState"
+            },
+            "attempt": {
+              "title": "Attempt",
+              "type": "integer"
+            },
+            "created_at_utc_ns": {
+              "title": "Created At Utc Ns",
+              "type": "integer"
+            },
+            "eligible_at_utc_ns": {
+              "title": "Eligible At Utc Ns",
+              "type": "integer"
+            },
+            "lease_expires_at_utc_ns": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Lease Expires At Utc Ns"
+            },
+            "worker_identifier": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Worker Identifier"
+            },
+            "subject": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Subject"
+            },
+            "stage": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Stage"
+            },
+            "error_kind": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Error Kind"
+            },
+            "terminal_at_utc_ns": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Terminal At Utc Ns"
+            },
+            "identity_truncated": {
+              "default": false,
+              "title": "Identity Truncated",
+              "type": "boolean"
+            },
+            "labels_truncated": {
+              "default": false,
+              "title": "Labels Truncated",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "identifier",
+            "kind",
+            "state",
+            "attempt",
+            "created_at_utc_ns",
+            "eligible_at_utc_ns",
+            "lease_expires_at_utc_ns",
+            "worker_identifier",
+            "subject",
+            "stage",
+            "error_kind"
+          ],
+          "title": "BoundedWorkActivity",
+          "type": "object"
+        },
+        "DatabaseFileKind": {
+          "enum": [
+            "database",
+            "wal",
+            "shared_memory"
+          ],
+          "type": "string"
+        },
         "DatabaseProcessActivity": {
           "additionalProperties": false,
           "properties": {
@@ -9341,15 +9782,15 @@
               "type": "integer"
             },
             "command": {
+              "maxLength": 96,
               "title": "Command",
-              "type": "string",
-              "maxLength": 96
+              "type": "string"
             },
             "working_directory": {
               "anyOf": [
                 {
-                  "type": "string",
-                  "maxLength": 160
+                  "maxLength": 160,
+                  "type": "string"
                 },
                 {
                   "type": "null"
@@ -9361,9 +9802,9 @@
               "items": {
                 "$ref": "#/$defs/DatabaseFileKind"
               },
+              "maxItems": 3,
               "title": "Database Files",
-              "type": "array",
-              "maxItems": 3
+              "type": "array"
             },
             "current_process": {
               "title": "Current Process",
@@ -9372,8 +9813,8 @@
             "source_tree_sha256": {
               "anyOf": [
                 {
-                  "type": "string",
-                  "maxLength": 64
+                  "maxLength": 64,
+                  "type": "string"
                 },
                 {
                   "type": "null"
@@ -9530,9 +9971,9 @@
               "items": {
                 "$ref": "#/$defs/ActivityLabelPart"
               },
+              "maxItems": 8,
               "title": "Path",
-              "type": "array",
-              "maxItems": 8
+              "type": "array"
             },
             "pending": {
               "title": "Pending",
@@ -9595,229 +10036,6 @@
           ],
           "title": "NetworkPathActivity",
           "type": "object"
-        },
-        "WorkKindActivity": {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "items": {
-                "$ref": "#/$defs/ActivityLabelPart"
-              },
-              "title": "Kind",
-              "type": "array",
-              "maxItems": 8
-            },
-            "pending": {
-              "title": "Pending",
-              "type": "integer"
-            },
-            "leased": {
-              "title": "Leased",
-              "type": "integer"
-            },
-            "completed": {
-              "title": "Completed",
-              "type": "integer"
-            },
-            "terminal_failure": {
-              "title": "Terminal Failure",
-              "type": "integer"
-            },
-            "recent_completed": {
-              "title": "Recent Completed",
-              "type": "integer"
-            },
-            "recent_terminal_failure": {
-              "title": "Recent Terminal Failure",
-              "type": "integer"
-            },
-            "cancelling": {
-              "default": 0,
-              "title": "Cancelling",
-              "type": "integer"
-            },
-            "cancelled": {
-              "default": 0,
-              "title": "Cancelled",
-              "type": "integer"
-            },
-            "recent_cancelled": {
-              "default": 0,
-              "title": "Recent Cancelled",
-              "type": "integer"
-            },
-            "labels_truncated": {
-              "default": false,
-              "title": "Labels Truncated",
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "kind",
-            "pending",
-            "leased",
-            "completed",
-            "terminal_failure",
-            "recent_completed",
-            "recent_terminal_failure"
-          ],
-          "title": "WorkKindActivity",
-          "type": "object"
-        },
-        "WorkState": {
-          "enum": [
-            "pending",
-            "leased",
-            "completed",
-            "terminal_failure",
-            "cancelling",
-            "cancelled"
-          ],
-          "title": "WorkState",
-          "type": "string"
-        },
-        "CarlResponsePage_JsonValue": {},
-        "ActivityLabelPart": {
-          "maxLength": 64,
-          "type": "string"
-        },
-        "BoundedWorkActivity": {
-          "additionalProperties": false,
-          "description": "Activity-monitor labels without changing explicit workspace progress.",
-          "properties": {
-            "identifier": {
-              "maxLength": 160,
-              "title": "Identifier",
-              "type": "string"
-            },
-            "kind": {
-              "items": {
-                "$ref": "#/$defs/ActivityLabelPart"
-              },
-              "maxItems": 8,
-              "title": "Kind",
-              "type": "array"
-            },
-            "state": {
-              "$ref": "#/$defs/WorkState"
-            },
-            "attempt": {
-              "title": "Attempt",
-              "type": "integer"
-            },
-            "created_at_utc_ns": {
-              "title": "Created At Utc Ns",
-              "type": "integer"
-            },
-            "eligible_at_utc_ns": {
-              "title": "Eligible At Utc Ns",
-              "type": "integer"
-            },
-            "lease_expires_at_utc_ns": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Lease Expires At Utc Ns"
-            },
-            "worker_identifier": {
-              "anyOf": [
-                {
-                  "maxLength": 160,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Worker Identifier"
-            },
-            "subject": {
-              "anyOf": [
-                {
-                  "maxLength": 160,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Subject"
-            },
-            "stage": {
-              "anyOf": [
-                {
-                  "maxLength": 160,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Stage"
-            },
-            "error_kind": {
-              "anyOf": [
-                {
-                  "maxLength": 160,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Error Kind"
-            },
-            "terminal_at_utc_ns": {
-              "anyOf": [
-                {
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Terminal At Utc Ns"
-            },
-            "identity_truncated": {
-              "default": false,
-              "title": "Identity Truncated",
-              "type": "boolean"
-            },
-            "labels_truncated": {
-              "default": false,
-              "title": "Labels Truncated",
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "identifier",
-            "kind",
-            "state",
-            "attempt",
-            "created_at_utc_ns",
-            "eligible_at_utc_ns",
-            "lease_expires_at_utc_ns",
-            "worker_identifier",
-            "subject",
-            "stage",
-            "error_kind"
-          ],
-          "title": "BoundedWorkActivity",
-          "type": "object"
-        },
-        "DatabaseFileKind": {
-          "enum": [
-            "database",
-            "wal",
-            "shared_memory"
-          ],
-          "type": "string"
         },
         "SchedulerActivity": {
           "additionalProperties": false,
@@ -10730,7 +10948,88 @@
           ],
           "title": "StageWaitKind",
           "type": "string"
-        }
+        },
+        "WorkKindActivity": {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "items": {
+                "$ref": "#/$defs/ActivityLabelPart"
+              },
+              "maxItems": 8,
+              "title": "Kind",
+              "type": "array"
+            },
+            "pending": {
+              "title": "Pending",
+              "type": "integer"
+            },
+            "leased": {
+              "title": "Leased",
+              "type": "integer"
+            },
+            "completed": {
+              "title": "Completed",
+              "type": "integer"
+            },
+            "terminal_failure": {
+              "title": "Terminal Failure",
+              "type": "integer"
+            },
+            "recent_completed": {
+              "title": "Recent Completed",
+              "type": "integer"
+            },
+            "recent_terminal_failure": {
+              "title": "Recent Terminal Failure",
+              "type": "integer"
+            },
+            "cancelling": {
+              "default": 0,
+              "title": "Cancelling",
+              "type": "integer"
+            },
+            "cancelled": {
+              "default": 0,
+              "title": "Cancelled",
+              "type": "integer"
+            },
+            "recent_cancelled": {
+              "default": 0,
+              "title": "Recent Cancelled",
+              "type": "integer"
+            },
+            "labels_truncated": {
+              "default": false,
+              "title": "Labels Truncated",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "pending",
+            "leased",
+            "completed",
+            "terminal_failure",
+            "recent_completed",
+            "recent_terminal_failure"
+          ],
+          "title": "WorkKindActivity",
+          "type": "object"
+        },
+        "WorkState": {
+          "enum": [
+            "pending",
+            "leased",
+            "completed",
+            "terminal_failure",
+            "cancelling",
+            "cancelled"
+          ],
+          "title": "WorkState",
+          "type": "string"
+        },
+        "CarlResponsePage_JsonValue": {}
       }
     },
     "annotations": {
@@ -13647,6 +13946,87 @@
               "minimum": 1,
               "title": "Scanned Page Count",
               "type": "integer"
+            },
+            "has_more": {
+              "default": false,
+              "description": "More workspace candidates remain; continue with next_cursor even when this batch is empty.",
+              "title": "Has More",
+              "type": "boolean"
+            },
+            "scan_stop_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "batch_full",
+                    "scan_limit",
+                    "exhausted"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scan Stop Reason"
+            },
+            "travel_estimate_missing_count": {
+              "default": 0,
+              "description": "Missing or expired routes among scanned status/price-matching candidates before review-state and claim filtering; can include reviewed or claimed listings. Not a workspace-wide total or eligible-item count.",
+              "minimum": 0,
+              "title": "Travel Estimate Missing Count",
+              "type": "integer"
+            },
+            "travel_estimate_unavailable_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Travel Estimate Unavailable Count",
+              "type": "integer"
+            },
+            "route_refresh_required": {
+              "default": false,
+              "title": "Route Refresh Required",
+              "type": "boolean"
+            },
+            "travel_refresh_hint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Travel Refresh Hint"
+            },
+            "travel_refresh_listing_identifiers": {
+              "default": [],
+              "items": {
+                "pattern": "^(?:[0-9]+|ebay:[0-9]{9,15})$",
+                "type": "string"
+              },
+              "maxItems": 100,
+              "title": "Travel Refresh Listing Identifiers",
+              "type": "array"
+            },
+            "travel_refresh_listings_truncated": {
+              "default": false,
+              "title": "Travel Refresh Listings Truncated",
+              "type": "boolean"
+            },
+            "travel_refresh_next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Continue route-refresh suggestions with acquire_review_batch.cursor and a new request_identifier, preserving travel filters; independent of whether review items remain.",
+              "title": "Travel Refresh Next Cursor"
             }
           },
           "required": [
@@ -16558,7 +16938,7 @@
               "type": "string"
             },
             "limit": {
-              "default": 5,
+              "default": 10,
               "maximum": 10,
               "minimum": 1,
               "title": "Limit",
@@ -16640,6 +17020,7 @@
               "type": "array"
             },
             "has_more": {
+              "description": "More items remain in this frozen batch; workspace_has_more describes subsequent workspace batches.",
               "title": "Has More",
               "type": "boolean"
             },
@@ -16670,6 +17051,85 @@
               "minimum": 1,
               "title": "Scanned Page Count",
               "type": "integer"
+            },
+            "workspace_has_more": {
+              "default": false,
+              "title": "Workspace Has More",
+              "type": "boolean"
+            },
+            "scan_stop_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "batch_full",
+                    "scan_limit",
+                    "exhausted"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scan Stop Reason"
+            },
+            "travel_estimate_missing_count": {
+              "default": 0,
+              "description": "Missing or expired routes among scanned status/price-matching candidates before review-state and claim filtering, including zero; can include reviewed or claimed listings. Not a workspace-wide total or eligible-item count.",
+              "minimum": 0,
+              "title": "Travel Estimate Missing Count",
+              "type": "integer"
+            },
+            "travel_estimate_unavailable_count": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Travel Estimate Unavailable Count",
+              "type": "integer"
+            },
+            "route_refresh_required": {
+              "default": false,
+              "title": "Route Refresh Required",
+              "type": "boolean"
+            },
+            "travel_refresh_hint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Travel Refresh Hint"
+            },
+            "travel_refresh_listing_identifiers": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 100,
+              "title": "Travel Refresh Listing Identifiers",
+              "type": "array"
+            },
+            "travel_refresh_listings_truncated": {
+              "default": false,
+              "title": "Travel Refresh Listings Truncated",
+              "type": "boolean"
+            },
+            "travel_refresh_next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Durable route-refresh continuation; pass as acquire_review_batch.cursor with the same travel filters and a new request_identifier.",
+              "title": "Travel Refresh Next Cursor"
             },
             "status_counts": {
               "additionalProperties": {
@@ -16886,6 +17346,7 @@
                   "type": "null"
                 }
               ],
+              "default": null,
               "title": "Prior Review Record Identifier"
             },
             "prior_disposition": {
@@ -16896,13 +17357,16 @@
                 {
                   "type": "null"
                 }
-              ]
+              ],
+              "default": null
             },
             "prior_note_available": {
+              "default": false,
               "title": "Prior Note Available",
               "type": "boolean"
             },
             "changed_components": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/ProjectionRevisionComponent"
               },
@@ -16910,6 +17374,7 @@
               "type": "array"
             },
             "scalar_fields_changed": {
+              "default": [],
               "items": {
                 "$ref": "#/$defs/ScalarFieldName"
               },
@@ -16917,19 +17382,14 @@
               "type": "array"
             },
             "scalar_comparison_available": {
+              "default": false,
               "title": "Scalar Comparison Available",
               "type": "boolean"
             }
           },
           "required": [
             "projection",
-            "review_state",
-            "prior_review_record_identifier",
-            "prior_disposition",
-            "prior_note_available",
-            "changed_components",
-            "scalar_fields_changed",
-            "scalar_comparison_available"
+            "review_state"
           ],
           "title": "ReviewBatchItemSummary",
           "type": "object"
@@ -16957,28 +17417,36 @@
               "$ref": "#/$defs/ListingStatus"
             },
             "title": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "price": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "location": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "condition": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "shipping": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "last_sale": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "description_available": {
+              "default": false,
               "title": "Description Available",
               "type": "boolean"
             },
             "seller_available": {
+              "default": false,
               "title": "Seller Available",
               "type": "boolean"
             },
@@ -16991,6 +17459,7 @@
                   "type": "null"
                 }
               ],
+              "default": null,
               "title": "Referenced Image Count"
             },
             "saved_image_count": {
@@ -17002,13 +17471,16 @@
                   "type": "null"
                 }
               ],
+              "default": null,
               "title": "Saved Image Count"
             },
             "analysis_available": {
+              "default": false,
               "title": "Analysis Available",
               "type": "boolean"
             },
             "warning_count": {
+              "default": 0,
               "minimum": 0,
               "title": "Warning Count",
               "type": "integer"
@@ -17024,7 +17496,7 @@
             "route_estimate": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/TravelEstimate"
+                  "$ref": "#/$defs/ReviewBatchRouteSummary"
                 },
                 {
                   "type": "null"
@@ -17038,21 +17510,64 @@
             "canonical_source_url",
             "as_of_completion_sequence",
             "projection_revision",
-            "status",
-            "title",
-            "price",
-            "location",
-            "condition",
-            "shipping",
-            "last_sale",
-            "description_available",
-            "seller_available",
-            "referenced_image_count",
-            "saved_image_count",
-            "analysis_available",
-            "warning_count"
+            "status"
           ],
           "title": "ReviewBatchProjectionSummary",
+          "type": "object"
+        },
+        "ReviewBatchRouteSummary": {
+          "additionalProperties": false,
+          "description": "Browsing metrics; the frozen batch item retains full route provenance.",
+          "properties": {
+            "status": {
+              "enum": [
+                "ready",
+                "unavailable"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "distance_meters": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Distance Meters"
+            },
+            "duration_seconds": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Duration Seconds"
+            },
+            "unavailable_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Unavailable Reason"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "title": "ReviewBatchRouteSummary",
           "type": "object"
         },
         "ReviewDisposition": {
@@ -17087,148 +17602,6 @@
           ],
           "title": "ScalarFieldName",
           "type": "string"
-        },
-        "TravelEstimate": {
-          "additionalProperties": false,
-          "properties": {
-            "status": {
-              "enum": [
-                "ready",
-                "unavailable"
-              ],
-              "title": "Status",
-              "type": "string"
-            },
-            "provider": {
-              "default": "openrouteservice",
-              "enum": [
-                "openrouteservice",
-                "osrm"
-              ],
-              "title": "Provider",
-              "type": "string"
-            },
-            "distance_meters": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "number"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Distance Meters"
-            },
-            "duration_seconds": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "number"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Duration Seconds"
-            },
-            "approximate": {
-              "default": true,
-              "title": "Approximate",
-              "type": "boolean"
-            },
-            "destination_label": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Destination Label"
-            },
-            "location_precision": {
-              "default": "unavailable",
-              "enum": [
-                "source_approximate",
-                "geocoded_locality",
-                "unavailable"
-              ],
-              "title": "Location Precision",
-              "type": "string"
-            },
-            "estimated_at_utc": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Estimated At Utc"
-            },
-            "unavailable_reason": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Unavailable Reason"
-            },
-            "record_identifier": {
-              "anyOf": [
-                {
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Record Identifier"
-            },
-            "expires_at_utc": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Expires At Utc"
-            },
-            "dataset_identifier": {
-              "anyOf": [
-                {
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Dataset Identifier"
-            }
-          },
-          "required": [
-            "status"
-          ],
-          "title": "TravelEstimate",
-          "type": "object"
         },
         "CarlResponsePage_JsonValue": {}
       }
@@ -22175,7 +22548,7 @@
   },
   {
     "name": "get_travel_data_status",
-    "description": "Check local routing/geocoding readiness and build progress; verify=true hashes active data and may take time.",
+    "description": "Read local readiness; verify=true queues exact selected-data verification and waits for the execution worker.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -22466,7 +22839,7 @@
       }
     },
     "annotations": {
-      "readOnlyHint": true,
+      "readOnlyHint": false,
       "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": false
@@ -22913,12 +23286,334 @@
           "title": "RefreshFailureSummary",
           "type": "object"
         },
+        "SchedulerBlocker": {
+          "enum": [
+            "dependency",
+            "building_dependencies",
+            "resource",
+            "execution_runner",
+            "metadata_runner",
+            "time",
+            "connectivity",
+            "resident_ownership",
+            "fairness",
+            "logical_policy",
+            "running",
+            "none_of_checked_conditions",
+            "terminal",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "SchedulerResourceName": {
+          "enum": [
+            "http",
+            "cpu",
+            "analysis",
+            "routing_engines",
+            "resident_sessions",
+            "resident_state_bytes"
+          ],
+          "type": "string"
+        },
+        "SchedulerResourceRequirement": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "#/$defs/SchedulerResourceName"
+            },
+            "units": {
+              "minimum": 1,
+              "title": "Units",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "units"
+          ],
+          "title": "SchedulerResourceRequirement",
+          "type": "object"
+        },
+        "SchedulerWorkStatus": {
+          "additionalProperties": false,
+          "properties": {
+            "work_handle": {
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Work Handle",
+              "type": "string"
+            },
+            "work_identifier": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Work Identifier"
+            },
+            "stage_handle": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Stage Handle"
+            },
+            "stage_identifier": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Stage Identifier"
+            },
+            "logical_state": {
+              "$ref": "#/$defs/WorkState"
+            },
+            "stage_state": {
+              "enum": [
+                "unregistered",
+                "pending",
+                "running",
+                "completed",
+                "cancelled",
+                "none"
+              ],
+              "title": "Stage State",
+              "type": "string"
+            },
+            "phase_family": {
+              "default": "other",
+              "enum": [
+                "http",
+                "cpu",
+                "analysis",
+                "coordinator",
+                "resident",
+                "dataset",
+                "travel",
+                "other"
+              ],
+              "title": "Phase Family",
+              "type": "string"
+            },
+            "execution": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Execution",
+              "type": "integer"
+            },
+            "execution_started_at_utc_ns": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Execution Started At Utc Ns"
+            },
+            "execution_age_ns": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Execution Age Ns"
+            },
+            "execution_age_method": {
+              "default": "unavailable",
+              "enum": [
+                "utc_estimate",
+                "unavailable"
+              ],
+              "title": "Execution Age Method",
+              "type": "string"
+            },
+            "scope_handle": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scope Handle"
+            },
+            "resources": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/SchedulerResourceRequirement"
+              },
+              "maxItems": 8,
+              "title": "Resources",
+              "type": "array"
+            },
+            "progress_state": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "building",
+                    "armed"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Progress State"
+            },
+            "recorded_wait_kind": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/StageWaitKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "recorded_observation_reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SchedulerBlocker"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "recorded_observation_at_utc_ns": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Recorded Observation At Utc Ns"
+            },
+            "observed_blockers": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/SchedulerBlocker"
+              },
+              "maxItems": 8,
+              "title": "Observed Blockers",
+              "type": "array"
+            },
+            "blocked_resources": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/SchedulerResourceName"
+              },
+              "maxItems": 8,
+              "title": "Blocked Resources",
+              "type": "array"
+            },
+            "observed_at_utc_ns": {
+              "minimum": 0,
+              "title": "Observed At Utc Ns",
+              "type": "integer"
+            },
+            "phase_ready_age_ns": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Phase Ready Age Ns"
+            },
+            "wait_age_ns": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Wait Age Ns"
+            },
+            "wait_observation_source": {
+              "default": "unavailable",
+              "enum": [
+                "advisory",
+                "admission",
+                "transition",
+                "unavailable"
+              ],
+              "title": "Wait Observation Source",
+              "type": "string"
+            },
+            "checks_complete": {
+              "default": false,
+              "title": "Checks Complete",
+              "type": "boolean"
+            },
+            "identity_omitted": {
+              "default": false,
+              "title": "Identity Omitted",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "work_handle",
+            "logical_state",
+            "stage_state",
+            "observed_at_utc_ns"
+          ],
+          "title": "SchedulerWorkStatus",
+          "type": "object"
+        },
         "SearchRefreshPhase": {
           "enum": [
             "search",
             "starting_item_collection",
             "collecting_item_pages",
             "extracting_item_pages",
+            "queueing_routes",
             "starting_image_collection",
             "collecting_images",
             "extracting_images",
@@ -23040,6 +23735,17 @@
           ],
           "title": "SearchRefreshProgress",
           "type": "object"
+        },
+        "StageWaitKind": {
+          "enum": [
+            "resource",
+            "time",
+            "dependency",
+            "connectivity",
+            "ownership"
+          ],
+          "title": "StageWaitKind",
+          "type": "string"
         },
         "WorkCancellationSummary": {
           "additionalProperties": false,
@@ -23362,339 +24068,7 @@
           "title": "WorkStatusDetails",
           "type": "object"
         },
-        "CarlResponsePage_JsonValue": {},
-        "SchedulerBlocker": {
-          "enum": [
-            "dependency",
-            "building_dependencies",
-            "resource",
-            "execution_runner",
-            "metadata_runner",
-            "time",
-            "connectivity",
-            "resident_ownership",
-            "fairness",
-            "logical_policy",
-            "running",
-            "none_of_checked_conditions",
-            "terminal",
-            "unknown"
-          ],
-          "type": "string"
-        },
-        "SchedulerResourceName": {
-          "enum": [
-            "http",
-            "cpu",
-            "analysis",
-            "routing_engines",
-            "resident_sessions",
-            "resident_state_bytes"
-          ],
-          "type": "string"
-        },
-        "SchedulerResourceRequirement": {
-          "additionalProperties": false,
-          "properties": {
-            "name": {
-              "$ref": "#/$defs/SchedulerResourceName"
-            },
-            "units": {
-              "minimum": 1,
-              "title": "Units",
-              "type": "integer"
-            }
-          },
-          "required": [
-            "name",
-            "units"
-          ],
-          "title": "SchedulerResourceRequirement",
-          "type": "object"
-        },
-        "SchedulerWorkStatus": {
-          "additionalProperties": false,
-          "properties": {
-            "work_handle": {
-              "maxLength": 64,
-              "minLength": 1,
-              "title": "Work Handle",
-              "type": "string"
-            },
-            "work_identifier": {
-              "anyOf": [
-                {
-                  "maxLength": 128,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Work Identifier"
-            },
-            "stage_handle": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Stage Handle"
-            },
-            "stage_identifier": {
-              "anyOf": [
-                {
-                  "maxLength": 128,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Stage Identifier"
-            },
-            "logical_state": {
-              "$ref": "#/$defs/WorkState"
-            },
-            "stage_state": {
-              "enum": [
-                "unregistered",
-                "pending",
-                "running",
-                "completed",
-                "cancelled",
-                "none"
-              ],
-              "title": "Stage State",
-              "type": "string"
-            },
-            "phase_family": {
-              "default": "other",
-              "enum": [
-                "http",
-                "cpu",
-                "analysis",
-                "coordinator",
-                "resident",
-                "dataset",
-                "travel",
-                "other"
-              ],
-              "title": "Phase Family",
-              "type": "string"
-            },
-            "execution": {
-              "default": 0,
-              "minimum": 0,
-              "title": "Execution",
-              "type": "integer"
-            },
-            "execution_started_at_utc_ns": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Execution Started At Utc Ns"
-            },
-            "execution_age_ns": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Execution Age Ns"
-            },
-            "execution_age_method": {
-              "default": "unavailable",
-              "enum": [
-                "utc_estimate",
-                "unavailable"
-              ],
-              "title": "Execution Age Method",
-              "type": "string"
-            },
-            "scope_handle": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Scope Handle"
-            },
-            "resources": {
-              "default": [],
-              "items": {
-                "$ref": "#/$defs/SchedulerResourceRequirement"
-              },
-              "maxItems": 8,
-              "title": "Resources",
-              "type": "array"
-            },
-            "progress_state": {
-              "anyOf": [
-                {
-                  "enum": [
-                    "building",
-                    "armed"
-                  ],
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Progress State"
-            },
-            "recorded_wait_kind": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/StageWaitKind"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
-            "recorded_observation_reason": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/SchedulerBlocker"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null
-            },
-            "recorded_observation_at_utc_ns": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Recorded Observation At Utc Ns"
-            },
-            "observed_blockers": {
-              "default": [],
-              "items": {
-                "$ref": "#/$defs/SchedulerBlocker"
-              },
-              "maxItems": 8,
-              "title": "Observed Blockers",
-              "type": "array"
-            },
-            "blocked_resources": {
-              "default": [],
-              "items": {
-                "$ref": "#/$defs/SchedulerResourceName"
-              },
-              "maxItems": 8,
-              "title": "Blocked Resources",
-              "type": "array"
-            },
-            "observed_at_utc_ns": {
-              "minimum": 0,
-              "title": "Observed At Utc Ns",
-              "type": "integer"
-            },
-            "phase_ready_age_ns": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Phase Ready Age Ns"
-            },
-            "wait_age_ns": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Wait Age Ns"
-            },
-            "wait_observation_source": {
-              "default": "unavailable",
-              "enum": [
-                "advisory",
-                "admission",
-                "transition",
-                "unavailable"
-              ],
-              "title": "Wait Observation Source",
-              "type": "string"
-            },
-            "checks_complete": {
-              "default": false,
-              "title": "Checks Complete",
-              "type": "boolean"
-            },
-            "identity_omitted": {
-              "default": false,
-              "title": "Identity Omitted",
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "work_handle",
-            "logical_state",
-            "stage_state",
-            "observed_at_utc_ns"
-          ],
-          "title": "SchedulerWorkStatus",
-          "type": "object"
-        },
-        "StageWaitKind": {
-          "enum": [
-            "resource",
-            "time",
-            "dependency",
-            "connectivity",
-            "ownership"
-          ],
-          "title": "StageWaitKind",
-          "type": "string"
-        }
+        "CarlResponsePage_JsonValue": {}
       }
     },
     "annotations": {
@@ -23765,7 +24139,7 @@
             },
             "compact": {
               "default": false,
-              "description": "Return scalar values and deduplicated sellers without repeated evidence or prior snapshots.",
+              "description": "Return scalar values, requested gallery images, and deduplicated sellers without repeated evidence or prior snapshots.",
               "title": "Compact",
               "type": "boolean"
             }
@@ -23919,6 +24293,176 @@
           ],
           "title": "AnalysisApplicability",
           "type": "string"
+        },
+        "CompactGallery": {
+          "additionalProperties": false,
+          "properties": {
+            "referenced_image_count": {
+              "minimum": 0,
+              "title": "Referenced Image Count",
+              "type": "integer"
+            },
+            "saved_image_count": {
+              "minimum": 0,
+              "title": "Saved Image Count",
+              "type": "integer"
+            },
+            "images": {
+              "items": {
+                "$ref": "#/$defs/CompactGalleryImage"
+              },
+              "maxItems": 100,
+              "title": "Images",
+              "type": "array"
+            },
+            "images_truncated": {
+              "title": "Images Truncated",
+              "type": "boolean"
+            },
+            "reference_set_truncated": {
+              "title": "Reference Set Truncated",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "referenced_image_count",
+            "saved_image_count",
+            "images",
+            "images_truncated",
+            "reference_set_truncated"
+          ],
+          "title": "CompactGallery",
+          "type": "object"
+        },
+        "CompactGalleryImage": {
+          "additionalProperties": false,
+          "properties": {
+            "gallery_order": {
+              "minimum": 0,
+              "title": "Gallery Order",
+              "type": "integer"
+            },
+            "original_url": {
+              "title": "Original Url",
+              "type": "string"
+            },
+            "photo_identifier": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Photo Identifier"
+            },
+            "image_result_record_identifier": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Image Result Record Identifier"
+            },
+            "image_artifact_identifier": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Image Artifact Identifier"
+            },
+            "download_state": {
+              "title": "Download State",
+              "type": "string"
+            },
+            "width": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Width"
+            },
+            "height": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Height"
+            }
+          },
+          "required": [
+            "gallery_order",
+            "original_url",
+            "photo_identifier",
+            "image_result_record_identifier",
+            "image_artifact_identifier",
+            "download_state"
+          ],
+          "title": "CompactGalleryImage",
+          "type": "object"
+        },
+        "CompactListingAnalysis": {
+          "additionalProperties": false,
+          "properties": {
+            "descriptor": {
+              "$ref": "#/$defs/ProjectionAnalysisDescriptor"
+            },
+            "applicability": {
+              "$ref": "#/$defs/AnalysisApplicability"
+            },
+            "applicability_reasons": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 10,
+              "title": "Applicability Reasons",
+              "type": "array"
+            },
+            "text": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Text"
+            },
+            "text_truncated": {
+              "default": false,
+              "title": "Text Truncated",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "descriptor",
+            "applicability",
+            "applicability_reasons"
+          ],
+          "title": "CompactListingAnalysis",
+          "type": "object"
         },
         "CompactReviewItem": {
           "additionalProperties": false,
@@ -24101,6 +24645,45 @@
                 }
               ],
               "title": "Seller Reference"
+            },
+            "gallery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CompactGallery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "analyses": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/CompactListingAnalysis"
+                  },
+                  "maxItems": 20,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Analyses"
+            },
+            "analyses_truncated": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Analyses Truncated"
             }
           },
           "required": [
@@ -25941,6 +26524,13 @@
               "title": "Maximum Candidate Listings Examined",
               "type": "integer"
             },
+            "maximum_travel_refresh_listings": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Maximum Travel Refresh Listings",
+              "type": "integer"
+            },
             "page_size": {
               "default": 25,
               "maximum": 100,
@@ -25964,6 +26554,17 @@
               "default": true,
               "title": "Include Travel",
               "type": "boolean"
+            },
+            "workspace_price_scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspacePriceScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [
@@ -25982,6 +26583,63 @@
           ],
           "title": "ListingStatus",
           "type": "string"
+        },
+        "Marketplace": {
+          "enum": [
+            "facebook",
+            "ebay"
+          ],
+          "title": "Marketplace",
+          "type": "string"
+        },
+        "SearchPriceRange": {
+          "additionalProperties": false,
+          "properties": {
+            "currency": {
+              "pattern": "^[A-Z]{3}$",
+              "title": "Currency",
+              "type": "string"
+            },
+            "minimum": {
+              "anyOf": [
+                {
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Minimum"
+            },
+            "maximum": {
+              "anyOf": [
+                {
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Maximum"
+            }
+          },
+          "required": [
+            "currency"
+          ],
+          "title": "SearchPriceRange",
+          "type": "object"
         },
         "TravelFilters": {
           "additionalProperties": false,
@@ -26019,6 +26677,74 @@
             }
           },
           "title": "TravelFilters",
+          "type": "object"
+        },
+        "WorkspacePriceRule": {
+          "additionalProperties": false,
+          "properties": {
+            "track_identifier": {
+              "minLength": 1,
+              "title": "Track Identifier",
+              "type": "string"
+            },
+            "search_run_record_identifier": {
+              "minLength": 1,
+              "title": "Search Run Record Identifier",
+              "type": "string"
+            },
+            "specification_version": {
+              "minimum": 1,
+              "title": "Specification Version",
+              "type": "integer"
+            },
+            "marketplace": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Marketplace"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "price": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SearchPriceRange"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "track_identifier",
+            "search_run_record_identifier",
+            "specification_version",
+            "marketplace"
+          ],
+          "title": "WorkspacePriceRule",
+          "type": "object"
+        },
+        "WorkspacePriceScope": {
+          "additionalProperties": false,
+          "properties": {
+            "tracks": {
+              "items": {
+                "$ref": "#/$defs/WorkspacePriceRule"
+              },
+              "maxItems": 100,
+              "minItems": 1,
+              "title": "Tracks",
+              "type": "array"
+            }
+          },
+          "required": [
+            "tracks"
+          ],
+          "title": "WorkspacePriceScope",
           "type": "object"
         }
       },
@@ -26066,6 +26792,62 @@
             "candidate_examination_limit_reached": {
               "title": "Candidate Examination Limit Reached",
               "type": "boolean"
+            },
+            "travel_estimate_missing_count": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Travel Estimate Missing Count",
+              "type": "integer"
+            },
+            "travel_estimate_unavailable_count": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Travel Estimate Unavailable Count",
+              "type": "integer"
+            },
+            "travel_refresh_hint": {
+              "anyOf": [
+                {
+                  "maxLength": 2000,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Travel Refresh Hint"
+            },
+            "travel_refresh_listing_identifiers": {
+              "default": [],
+              "items": {
+                "pattern": "^(?:[0-9]+|ebay:[0-9]{9,15})$",
+                "type": "string"
+              },
+              "maxItems": 100,
+              "title": "Travel Refresh Listing Identifiers",
+              "type": "array"
+            },
+            "travel_refresh_listings_truncated": {
+              "default": false,
+              "title": "Travel Refresh Listings Truncated",
+              "type": "boolean"
+            },
+            "travel_refresh_next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Pass as cursor with the same filters to continue route-refresh suggestions, even when next_cursor is null.",
+              "title": "Travel Refresh Next Cursor"
             },
             "listings": {
               "items": {
@@ -30528,7 +31310,7 @@
   },
   {
     "name": "list_workspace_listings",
-    "description": "Page through compact workspace listings; use get_workspace_listing for details.",
+    "description": "Browse a bounded workspace index with text/location filters and progress; follow next_cursor for partial pages and use get_workspace_listing for details.",
     "inputSchema": {
       "type": "object",
       "$defs": {
@@ -30618,7 +31400,7 @@
             "maximum_gallery_images_per_listing": {
               "default": 0,
               "deprecated": true,
-              "description": "Accepted for compatibility; compact rows return gallery counts only.",
+              "description": "Accepted for compatibility; index rows omit exact gallery counts. Use get_workspace_listing for gallery evidence.",
               "maximum": 10,
               "minimum": 0,
               "title": "Maximum Gallery Images Per Listing",
@@ -30627,7 +31409,7 @@
             "maximum_analyses_per_listing": {
               "default": 1,
               "deprecated": true,
-              "description": "Accepted for compatibility; compact rows return analysis presence only.",
+              "description": "Accepted for compatibility; index rows load analysis presence only for an explicit analysis filter. Use get_workspace_listing for analyses.",
               "maximum": 5,
               "minimum": 0,
               "title": "Maximum Analyses Per Listing",
@@ -30641,7 +31423,8 @@
               "type": "integer"
             },
             "maximum_candidate_listings_examined": {
-              "default": 2500,
+              "default": 500,
+              "description": "At most 500 candidates are hydrated per call; larger legacy values are accepted and capped. Follow next_cursor when the scan stops early.",
               "maximum": 10000,
               "minimum": 1,
               "title": "Maximum Candidate Listings Examined",
@@ -30670,6 +31453,56 @@
               "default": true,
               "title": "Include Travel",
               "type": "boolean"
+            },
+            "text_query": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Literal case-insensitive substring in retained title, location or condition browsing text.",
+              "title": "Text Query"
+            },
+            "location_query": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Literal case-insensitive substring in retained location text, combined with other filters.",
+              "title": "Location Query"
+            },
+            "include_preview_images": {
+              "default": false,
+              "description": "Include bounded preview URLs in index rows; exact listing reads retain full galleries.",
+              "title": "Include Preview Images",
+              "type": "boolean"
+            },
+            "maximum_scan_seconds": {
+              "default": 10.0,
+              "exclusiveMinimum": 0,
+              "maximum": 30,
+              "title": "Maximum Scan Seconds",
+              "type": "number"
+            },
+            "response_byte_budget": {
+              "default": 18000,
+              "maximum": 32000,
+              "minimum": 4096,
+              "title": "Response Byte Budget",
+              "type": "integer"
             }
           },
           "required": [
@@ -30775,7 +31608,7 @@
             },
             "listings": {
               "items": {
-                "$ref": "#/$defs/WorkspaceListingSummary"
+                "$ref": "#/$defs/WorkspaceListingIndexSummary"
               },
               "maxItems": 100,
               "title": "Listings",
@@ -30791,6 +31624,42 @@
                 }
               ],
               "title": "Next Cursor"
+            },
+            "has_more": {
+              "default": false,
+              "title": "Has More",
+              "type": "boolean"
+            },
+            "scan_stop_reason": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "page_full",
+                    "candidate_limit",
+                    "time_limit",
+                    "response_byte_limit",
+                    "exhausted"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Scan Stop Reason"
+            },
+            "elapsed_seconds": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Elapsed Seconds",
+              "type": "number"
+            },
+            "response_bytes": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Response Bytes",
+              "type": "integer"
             }
           },
           "required": [
@@ -30924,151 +31793,9 @@
           "title": "ListingStatus",
           "type": "string"
         },
-        "TravelEstimate": {
+        "WorkspaceListingIndexSummary": {
           "additionalProperties": false,
-          "properties": {
-            "status": {
-              "enum": [
-                "ready",
-                "unavailable"
-              ],
-              "title": "Status",
-              "type": "string"
-            },
-            "provider": {
-              "default": "openrouteservice",
-              "enum": [
-                "openrouteservice",
-                "osrm"
-              ],
-              "title": "Provider",
-              "type": "string"
-            },
-            "distance_meters": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "number"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Distance Meters"
-            },
-            "duration_seconds": {
-              "anyOf": [
-                {
-                  "minimum": 0,
-                  "type": "number"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Duration Seconds"
-            },
-            "approximate": {
-              "default": true,
-              "title": "Approximate",
-              "type": "boolean"
-            },
-            "destination_label": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Destination Label"
-            },
-            "location_precision": {
-              "default": "unavailable",
-              "enum": [
-                "source_approximate",
-                "geocoded_locality",
-                "unavailable"
-              ],
-              "title": "Location Precision",
-              "type": "string"
-            },
-            "estimated_at_utc": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Estimated At Utc"
-            },
-            "unavailable_reason": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Unavailable Reason"
-            },
-            "record_identifier": {
-              "anyOf": [
-                {
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Record Identifier"
-            },
-            "expires_at_utc": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Expires At Utc"
-            },
-            "dataset_identifier": {
-              "anyOf": [
-                {
-                  "minLength": 1,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "default": null,
-              "title": "Dataset Identifier"
-            }
-          },
-          "required": [
-            "status"
-          ],
-          "title": "TravelEstimate",
-          "type": "object"
-        },
-        "WorkspaceListingSummary": {
-          "additionalProperties": false,
-          "description": "Compact workspace index entry; use get_workspace_listing for evidence.",
+          "description": "Response-only browsing fields; exact listing reads retain full evidence.",
           "properties": {
             "listing_identifier": {
               "pattern": "^(?:[0-9]+|ebay:[0-9]{9,15})$",
@@ -31084,13 +31811,16 @@
               "$ref": "#/$defs/ListingStatus"
             },
             "title": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "price": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "location": {
-              "$ref": "#/$defs/JsonValue"
+              "$ref": "#/$defs/JsonValue",
+              "default": null
             },
             "condition": {
               "$ref": "#/$defs/JsonValue",
@@ -31113,15 +31843,32 @@
                   "type": "null"
                 }
               ],
+              "default": null,
               "title": "Preview Image Url"
             },
             "description_available": {
-              "title": "Description Available",
-              "type": "boolean"
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Description Available"
             },
             "seller_available": {
-              "title": "Seller Available",
-              "type": "boolean"
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Seller Available"
             },
             "referenced_image_count": {
               "anyOf": [
@@ -31150,13 +31897,30 @@
               "title": "Saved Image Count"
             },
             "analysis_available": {
-              "title": "Analysis Available",
-              "type": "boolean"
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Analysis Available"
             },
             "projection_revision_sha256": {
-              "pattern": "^[0-9a-f]{64}$",
-              "title": "Projection Revision Sha256",
-              "type": "string"
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Present when a full projection revision was composed; obtain exact evidence with get_workspace_listing before recording a review.",
+              "title": "Projection Revision Sha256"
             },
             "warnings": {
               "default": [],
@@ -31170,29 +31934,83 @@
             "route_estimate": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/TravelEstimate"
+                  "$ref": "#/$defs/WorkspaceListingRouteSummary"
                 },
                 {
                   "type": "null"
                 }
               ],
               "default": null
+            },
+            "truncated_fields": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Truncated Fields",
+              "type": "array"
             }
           },
           "required": [
             "listing_identifier",
             "canonical_source_url",
-            "status",
-            "title",
-            "price",
-            "location",
-            "preview_image_url",
-            "description_available",
-            "seller_available",
-            "analysis_available",
-            "projection_revision_sha256"
+            "status"
           ],
-          "title": "WorkspaceListingSummary",
+          "title": "WorkspaceListingIndexSummary",
+          "type": "object"
+        },
+        "WorkspaceListingRouteSummary": {
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": [
+                "ready",
+                "unavailable"
+              ],
+              "title": "Status",
+              "type": "string"
+            },
+            "distance_meters": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Distance Meters"
+            },
+            "duration_seconds": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Duration Seconds"
+            },
+            "unavailable_reason": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Unavailable Reason"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "title": "WorkspaceListingRouteSummary",
           "type": "object"
         },
         "CarlResponsePage_JsonValue": {}
@@ -33359,7 +34177,7 @@
   },
   {
     "name": "record_listing_reviews",
-    "description": "Idempotently record inspected state through an active claimed review batch.",
+    "description": "Record through an active claimed batch using its token or owner and full or aggregate-only projection hashes.",
     "inputSchema": {
       "type": "object",
       "$defs": {
@@ -33372,7 +34190,15 @@
               "type": "string"
             },
             "projection_revision": {
-              "$ref": "#/$defs/ProjectionRevision"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectionRevision"
+                },
+                {
+                  "$ref": "#/$defs/ReviewProjectionRevisionReference"
+                }
+              ],
+              "title": "Projection Revision"
             },
             "inspected": {
               "default": true,
@@ -33489,15 +34315,31 @@
               "type": "string"
             },
             "claim_token": {
-              "minLength": 1,
-              "title": "Claim Token",
-              "type": "string"
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Claim Token"
             },
             "claim_owner_identifier": {
-              "maxLength": 200,
-              "minLength": 1,
-              "title": "Claim Owner Identifier",
-              "type": "string"
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Claim Owner Identifier"
             },
             "reviews": {
               "items": {
@@ -33513,8 +34355,6 @@
             "request_identifier",
             "workspace_record_identifier",
             "batch_record_identifier",
-            "claim_token",
-            "claim_owner_identifier",
             "reviews"
           ],
           "title": "RecordClaimedListingReviewsRequest",
@@ -33529,6 +34369,22 @@
           ],
           "title": "ReviewDisposition",
           "type": "string"
+        },
+        "ReviewProjectionRevisionReference": {
+          "additionalProperties": false,
+          "description": "A compact revision is resolved against an immutable stored review batch.",
+          "properties": {
+            "aggregate_sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Aggregate Sha256",
+              "type": "string"
+            }
+          },
+          "required": [
+            "aggregate_sha256"
+          ],
+          "title": "ReviewProjectionRevisionReference",
+          "type": "object"
         }
       },
       "properties": {
@@ -33883,7 +34739,7 @@
   },
   {
     "name": "record_workspace_bulk_review",
-    "description": "Atomically review a bounded selection; defaults to available and unreviewed.",
+    "description": "Review a bounded selection; claim credentials restrict writes to your active claim members.",
     "inputSchema": {
       "type": "object",
       "$defs": {
@@ -33996,6 +34852,35 @@
               "minimum": 1,
               "title": "Maximum Candidate Listings Examined",
               "type": "integer"
+            },
+            "claim_token": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The active lease.claim_token from acquire_review_batch. Restricts every selection, including workspace, to the token's active claim members; no listings outside that claim are recorded. The owner may be supplied for an additional exact ownership check.",
+              "title": "Claim Token"
+            },
+            "claim_owner_identifier": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The active lease.owner_identifier. With claim_token, checks that exact claim's owner. Supplied alone, restricts the selection to members of all your active claims in this workspace. Without either claim credential, the whole bounded selection is used.",
+              "title": "Claim Owner Identifier"
             }
           },
           "required": [
@@ -34356,7 +35241,7 @@
             },
             "released_listing_count": {
               "maximum": 100,
-              "minimum": 1,
+              "minimum": 0,
               "title": "Released Listing Count",
               "type": "integer"
             },
@@ -39334,6 +40219,353 @@
     }
   },
   {
+    "name": "request_workspace_route_refresh",
+    "description": "Queue routes for a bounded workspace or batch page; follow next_cursor with a new request ID. Skip current estimates by default; reviews and claims do not restrict routing.",
+    "inputSchema": {
+      "type": "object",
+      "$defs": {
+        "ListingStatus": {
+          "enum": [
+            "available",
+            "pending",
+            "sold",
+            "unavailable",
+            "unknown"
+          ],
+          "title": "ListingStatus",
+          "type": "string"
+        },
+        "RequestWorkspaceRouteRefresh": {
+          "additionalProperties": false,
+          "properties": {
+            "request_identifier": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Request Identifier",
+              "type": "string"
+            },
+            "workspace_record_identifier": {
+              "minLength": 1,
+              "title": "Workspace Record Identifier",
+              "type": "string"
+            },
+            "batch_record_identifier": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Batch Record Identifier"
+            },
+            "page_size": {
+              "default": 100,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            },
+            "cursor": {
+              "anyOf": [
+                {
+                  "maxLength": 100,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cursor"
+            },
+            "statuses": {
+              "default": [
+                "available"
+              ],
+              "items": {
+                "$ref": "#/$defs/ListingStatus"
+              },
+              "maxItems": 5,
+              "minItems": 1,
+              "title": "Statuses",
+              "type": "array"
+            },
+            "only_missing_or_expired": {
+              "default": true,
+              "title": "Only Missing Or Expired",
+              "type": "boolean"
+            },
+            "maximum_scan_seconds": {
+              "default": 10,
+              "exclusiveMinimum": 0,
+              "maximum": 30,
+              "title": "Maximum Scan Seconds",
+              "type": "number"
+            }
+          },
+          "required": [
+            "request_identifier",
+            "workspace_record_identifier"
+          ],
+          "title": "RequestWorkspaceRouteRefresh",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RequestWorkspaceRouteRefresh"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "title": "request_workspace_route_refreshArguments"
+    },
+    "outputSchema": {
+      "type": "object",
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "workspace_record_identifier": {
+              "title": "Workspace Record Identifier",
+              "type": "string"
+            },
+            "batch_record_identifier": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Batch Record Identifier"
+            },
+            "examined_listing_count": {
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Examined Listing Count",
+              "type": "integer"
+            },
+            "matching_status_count": {
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Matching Status Count",
+              "type": "integer"
+            },
+            "skipped_status_count": {
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Skipped Status Count",
+              "type": "integer"
+            },
+            "skipped_current_estimate_count": {
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Skipped Current Estimate Count",
+              "type": "integer"
+            },
+            "requested_listing_count": {
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Requested Listing Count",
+              "type": "integer"
+            },
+            "created_work_count": {
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Created Work Count",
+              "type": "integer"
+            },
+            "work_identifiers": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 100,
+              "title": "Work Identifiers",
+              "type": "array"
+            },
+            "listing_identifiers": {
+              "items": {
+                "pattern": "^(?:[0-9]+|ebay:[0-9]{9,15})$",
+                "type": "string"
+              },
+              "maxItems": 100,
+              "title": "Listing Identifiers",
+              "type": "array"
+            },
+            "next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Next Cursor"
+            },
+            "has_more": {
+              "default": false,
+              "title": "Has More",
+              "type": "boolean"
+            },
+            "cached_origin_available": {
+              "title": "Cached Origin Available",
+              "type": "boolean"
+            },
+            "count_scope": {
+              "default": "This page of workspace membership or frozen batch members, filtered by current status; review dispositions and active claims do not restrict route refreshes.",
+              "title": "Count Scope",
+              "type": "string"
+            }
+          },
+          "required": [
+            "workspace_record_identifier",
+            "examined_listing_count",
+            "matching_status_count",
+            "skipped_status_count",
+            "skipped_current_estimate_count",
+            "requested_listing_count",
+            "created_work_count",
+            "work_identifiers",
+            "listing_identifiers",
+            "next_cursor",
+            "cached_origin_available"
+          ],
+          "title": "WorkspaceRouteRefreshResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "carl_tool_response_page",
+              "default": "carl_tool_response_page",
+              "title": "Kind",
+              "type": "string"
+            },
+            "tool_name": {
+              "title": "Tool Name",
+              "type": "string"
+            },
+            "cursor": {
+              "title": "Cursor",
+              "type": "string"
+            },
+            "payload_format": {
+              "enum": [
+                "structured_json",
+                "mcp_result_json"
+              ],
+              "title": "Payload Format",
+              "type": "string"
+            },
+            "encoding": {
+              "const": "utf-8",
+              "default": "utf-8",
+              "title": "Encoding",
+              "type": "string"
+            },
+            "fragment_location": {
+              "const": "structuredContent.json_fragment",
+              "default": "structuredContent.json_fragment",
+              "title": "Fragment Location",
+              "type": "string"
+            },
+            "total_json_bytes": {
+              "minimum": 0,
+              "title": "Total Json Bytes",
+              "type": "integer"
+            },
+            "sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Sha256",
+              "type": "string"
+            },
+            "offset": {
+              "description": "Unicode character offset in the original response JSON",
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            },
+            "next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Next Cursor"
+            },
+            "has_more": {
+              "title": "Has More",
+              "type": "boolean"
+            },
+            "original_is_error": {
+              "title": "Original Is Error",
+              "type": "boolean"
+            },
+            "critical_metadata": {
+              "additionalProperties": {
+                "$ref": "#/$defs/CarlResponsePage_JsonValue"
+              },
+              "title": "Critical Metadata",
+              "type": "object"
+            },
+            "recovery_instructions": {
+              "default": "Read this full page from structuredContent, including json_fragment; content text is only a notice. Call get_tool_response_page with next_cursor until has_more is false. Concatenate json_fragment strings in offset order and parse the compact JSON. For structured_json it is the original structured payload; original_is_error retains the tool error flag. For mcp_result_json it is the complete original MCP result. Do not repeat the original tool: it already ran. After retaining the final fragment, call get_tool_response_page with that page's cursor and acknowledge=true for a small receipt. Retrieve unread pages before restarting this server process.",
+              "title": "Recovery Instructions",
+              "type": "string"
+            },
+            "json_fragment": {
+              "title": "Json Fragment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool_name",
+            "cursor",
+            "payload_format",
+            "total_json_bytes",
+            "sha256",
+            "offset",
+            "next_cursor",
+            "has_more",
+            "original_is_error",
+            "json_fragment"
+          ],
+          "title": "ToolResponsePage",
+          "type": "object"
+        }
+      ],
+      "$defs": {
+        "CarlResponsePage_JsonValue": {}
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true
+    },
+    "_meta": {
+      "carl/operation": [
+        "carl",
+        "travel",
+        "request_workspace_route_refresh"
+      ]
+    }
+  },
+  {
     "name": "retry_image_failures",
     "description": "Requeue terminal image work linked to one exact search run or refresh.",
     "inputSchema": {
@@ -40203,6 +41435,251 @@
         "carl",
         "review",
         "retry_workspace_search_track"
+      ]
+    }
+  },
+  {
+    "name": "revert_workspace_bulk_review",
+    "description": "Revert reviews from an exact bulk operation, optionally preserving excluded listings; retain history and later reviews. Idempotent by request_identifier.",
+    "inputSchema": {
+      "type": "object",
+      "$defs": {
+        "RevertWorkspaceBulkReviewRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "request_identifier": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Request Identifier",
+              "type": "string"
+            },
+            "operation_identifier": {
+              "description": "The operation_identifier returned by record_workspace_bulk_review.",
+              "minLength": 1,
+              "title": "Operation Identifier",
+              "type": "string"
+            },
+            "exclude_listing_identifiers": {
+              "default": [],
+              "description": "Preserve these listings' reviews from the source operation; other source reviews are retracted. IDs not written by that operation are harmless.",
+              "items": {
+                "pattern": "^(?:[0-9]+|ebay:[0-9]{9,15})$",
+                "type": "string"
+              },
+              "maxItems": 10000,
+              "title": "Exclude Listing Identifiers",
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "request_identifier",
+            "operation_identifier"
+          ],
+          "title": "RevertWorkspaceBulkReviewRequest",
+          "type": "object"
+        }
+      },
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/RevertWorkspaceBulkReviewRequest"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "title": "revert_workspace_bulk_reviewArguments"
+    },
+    "outputSchema": {
+      "type": "object",
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "operation_identifier": {
+              "minLength": 1,
+              "title": "Operation Identifier",
+              "type": "string"
+            },
+            "source_operation_identifier": {
+              "minLength": 1,
+              "title": "Source Operation Identifier",
+              "type": "string"
+            },
+            "workspace_record_identifier": {
+              "minLength": 1,
+              "title": "Workspace Record Identifier",
+              "type": "string"
+            },
+            "source_review_count": {
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Source Review Count",
+              "type": "integer"
+            },
+            "preserved_count": {
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Preserved Count",
+              "type": "integer"
+            },
+            "reverted_count": {
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Reverted Count",
+              "type": "integer"
+            },
+            "already_reverted_count": {
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Already Reverted Count",
+              "type": "integer"
+            },
+            "review_heads_changed_count": {
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Review Heads Changed Count",
+              "type": "integer"
+            },
+            "reverted_at_utc": {
+              "title": "Reverted At Utc",
+              "type": "string"
+            }
+          },
+          "required": [
+            "operation_identifier",
+            "source_operation_identifier",
+            "workspace_record_identifier",
+            "source_review_count",
+            "preserved_count",
+            "reverted_count",
+            "already_reverted_count",
+            "review_heads_changed_count",
+            "reverted_at_utc"
+          ],
+          "title": "RevertWorkspaceBulkReviewResult",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "carl_tool_response_page",
+              "default": "carl_tool_response_page",
+              "title": "Kind",
+              "type": "string"
+            },
+            "tool_name": {
+              "title": "Tool Name",
+              "type": "string"
+            },
+            "cursor": {
+              "title": "Cursor",
+              "type": "string"
+            },
+            "payload_format": {
+              "enum": [
+                "structured_json",
+                "mcp_result_json"
+              ],
+              "title": "Payload Format",
+              "type": "string"
+            },
+            "encoding": {
+              "const": "utf-8",
+              "default": "utf-8",
+              "title": "Encoding",
+              "type": "string"
+            },
+            "fragment_location": {
+              "const": "structuredContent.json_fragment",
+              "default": "structuredContent.json_fragment",
+              "title": "Fragment Location",
+              "type": "string"
+            },
+            "total_json_bytes": {
+              "minimum": 0,
+              "title": "Total Json Bytes",
+              "type": "integer"
+            },
+            "sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Sha256",
+              "type": "string"
+            },
+            "offset": {
+              "description": "Unicode character offset in the original response JSON",
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            },
+            "next_cursor": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Next Cursor"
+            },
+            "has_more": {
+              "title": "Has More",
+              "type": "boolean"
+            },
+            "original_is_error": {
+              "title": "Original Is Error",
+              "type": "boolean"
+            },
+            "critical_metadata": {
+              "additionalProperties": {
+                "$ref": "#/$defs/CarlResponsePage_JsonValue"
+              },
+              "title": "Critical Metadata",
+              "type": "object"
+            },
+            "recovery_instructions": {
+              "default": "Read this full page from structuredContent, including json_fragment; content text is only a notice. Call get_tool_response_page with next_cursor until has_more is false. Concatenate json_fragment strings in offset order and parse the compact JSON. For structured_json it is the original structured payload; original_is_error retains the tool error flag. For mcp_result_json it is the complete original MCP result. Do not repeat the original tool: it already ran. After retaining the final fragment, call get_tool_response_page with that page's cursor and acknowledge=true for a small receipt. Retrieve unread pages before restarting this server process.",
+              "title": "Recovery Instructions",
+              "type": "string"
+            },
+            "json_fragment": {
+              "title": "Json Fragment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tool_name",
+            "cursor",
+            "payload_format",
+            "total_json_bytes",
+            "sha256",
+            "offset",
+            "next_cursor",
+            "has_more",
+            "original_is_error",
+            "json_fragment"
+          ],
+          "title": "ToolResponsePage",
+          "type": "object"
+        }
+      ],
+      "$defs": {
+        "CarlResponsePage_JsonValue": {}
+      }
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "_meta": {
+      "carl/operation": [
+        "carl",
+        "review",
+        "revert_workspace_bulk_review"
       ]
     }
   },

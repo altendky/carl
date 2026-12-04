@@ -10,7 +10,11 @@ from carl._tests.test_review_response_details import _provenance
 from carl.core.components import Component, ComponentId
 from carl.core.models import JsonValue, RecordDraft
 from carl.core.review_errors import ReviewInputError
-from carl.core.review_response_pages import PagedReviewBatchAcquisition, workspace_batch_cursor
+from carl.core.review_response_pages import (
+    PagedReviewBatchAcquisition,
+    travel_batch_cursor,
+    workspace_batch_cursor,
+)
 from carl.core.review_workspace import (
     REVIEW_BATCH_KIND,
     AcquireReviewBatchRequest,
@@ -37,7 +41,9 @@ def _batch(cursor: str | None) -> ReviewBatch:
 async def test_workspace_cursor_is_durable_scoped_and_preserves_legacy_tokens(
     tmp_path: Path,
 ) -> None:
-    batch = _batch("raw-frozen-run-set-" + "x" * 6_000)
+    batch = _batch("raw-frozen-run-set-" + "x" * 6_000).model_copy(
+        update={"travel_refresh_next_cursor": "raw-travel-run-set-" + "y" * 6_000}
+    )
     path = tmp_path / "continuations.sqlite3"
     async with Database.managed(path, initialize=True) as database:
         await database.publish_records_operation(
@@ -70,11 +76,19 @@ async def test_workspace_cursor_is_durable_scoped_and_preserves_legacy_tokens(
         )
         assert await application._review_batch_workspace_cursor("workspace", None) is None
         assert (
+            await application._review_batch_workspace_cursor(
+                "workspace", travel_batch_cursor(batch)
+            )
+            == batch.travel_refresh_next_cursor
+        )
+        assert (
             await application._review_batch_workspace_cursor("workspace", "legacy-token")
             == "legacy-token"
         )
         with pytest.raises(ReviewInputError, match="another workspace"):
             await application._review_batch_workspace_cursor("other", workspace_batch_cursor(batch))
+        with pytest.raises(ReviewInputError, match="another workspace"):
+            await application._review_batch_workspace_cursor("other", travel_batch_cursor(batch))
         assert (
             await application.get_review_batch(batch.record_identifier)
         ).next_cursor == batch.next_cursor
@@ -107,7 +121,12 @@ async def test_acquisition_replay_uses_original_short_cursor_before_resolution(
         cursor="batch:previous-batch",
         compact=True,
     )
-    stored = ReviewBatchAcquisition(batch=_batch(None), lease=None)
+    stored = ReviewBatchAcquisition(
+        batch=_batch("raw-workspace-" + "x" * 6000).model_copy(
+            update={"travel_refresh_next_cursor": "raw-travel-" + "y" * 6000}
+        ),
+        lease=None,
+    )
     expected_hash = review_mutation_request_sha256("acquire_batch", request)
 
     async def replay(
@@ -129,3 +148,22 @@ async def test_acquisition_replay_uses_original_short_cursor_before_resolution(
         result = await ReviewApplication(database, tmp_path).acquire_review_batch(request)
         assert isinstance(result, PagedReviewBatchAcquisition)
         assert result.batch.record_identifier == stored.batch.record_identifier
+        assert result.batch.travel_refresh_next_cursor == "travel-batch:previous-batch"
+        assert result.batch.workspace_next_cursor == "batch:previous-batch"
+        assert result.response_bytes <= 9000
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raw_cursor", [None, "batch:another", "travel-batch:another"])
+async def test_travel_cursor_rejects_exhausted_or_chained_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_cursor: str | None
+) -> None:
+    async def get_batch(_self: ReviewApplication, _identifier: str) -> ReviewBatch:
+        return _batch("raw-workspace").model_copy(update={"travel_refresh_next_cursor": raw_cursor})
+
+    monkeypatch.setattr(ReviewApplication, "get_review_batch", get_batch)
+    async with Database.managed(tmp_path / "invalid-travel.sqlite3", initialize=True) as database:
+        with pytest.raises(ReviewInputError):
+            await ReviewApplication(database, tmp_path)._review_batch_workspace_cursor(
+                "workspace", "travel-batch:previous-batch"
+            )

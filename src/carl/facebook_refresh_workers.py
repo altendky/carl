@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import islice
 from time import perf_counter_ns, time_ns
 from typing import cast
 from uuid import NAMESPACE_URL, uuid5
@@ -35,8 +36,8 @@ from carl.core.facebook_search_support import (
     require_supported_facebook_search_acquisition,
 )
 from carl.core.facebook_work import (
-    COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     CollectItemPayload,
+    ItemPageFollowupDecision,
     SearchRunListingCandidates,
     SuccessfulItemPageResult,
     collect_item_work,
@@ -76,9 +77,11 @@ from carl.io.browser_identity import brave_navigation_headers
 from carl.io.provenance import process_invocation
 from carl.io.sqlite import Database
 from carl.io.worker import TypedWorkHandler, WorkHandlerRegistry
+from carl.refresh_route_workers import queue_workspace_refresh_routes
 
 REFRESH_FACEBOOK_SEARCH = ComponentId(("carl", "facebook", "refresh", "search"))
 _CHILD_WAIT_DELAY_NS = 5_000_000_000
+_IMAGE_INTAKE_BATCH_SIZE = 32
 
 
 def _component_anchor() -> None:
@@ -199,7 +202,10 @@ async def _search_phase(
     payload: RefreshSearchPayload,
     context: AttemptContext,
     dependencies: RefreshWorkerDependencies,
+    *,
+    checkpoint: dict[str, JsonValue] | None = None,
 ) -> WorkOutcome:
+    checkpoint = checkpoint or {}
     database = dependencies.database
     requester_kind = ("carl", "facebook", "search_refresh", "search")
     requested = await database.requested_work_identifiers(
@@ -241,6 +247,9 @@ async def _search_phase(
         search_work_identifier = enqueued.work_item_identifier
     result = await database.work(search_work_identifier)
     if result.get("state") in {WorkState.PENDING.value, WorkState.LEASED.value}:
+        streamed, more = await _stream_search_items(
+            payload, result, context, dependencies, checkpoint=checkpoint
+        )
         return RetryWork(
             inputs=(
                 NamedInput(
@@ -248,10 +257,16 @@ async def _search_phase(
                     object_identifier=payload.base_search_run_record_identifier,
                 ),
             ),
-            delay_ns=_search_child_delay_ns(result, dependencies.utc_now_ns()),
-            progress_watch=WorkProgressWatch(work_identifiers=(search_work_identifier,)),
-            reason={"kind": "waiting_for_search_collection"},
+            delay_ns=0 if more else _search_child_delay_ns(result, dependencies.utc_now_ns()),
+            progress_watch=None
+            if more
+            else WorkProgressWatch(
+                work_identifiers=(search_work_identifier,),
+                consumer_requester_kinds=(("carl", "facebook", "search_refresh", "item"),),
+            ),
+            reason={"kind": "continue_refresh" if more else "waiting_for_search_collection"},
             result={
+                **streamed,
                 "stage": "collecting_search",
                 "search_work_identifier": search_work_identifier,
             },
@@ -280,7 +295,6 @@ async def _search_phase(
                     "kind": "search_refresh_resumed_transient_search_failure",
                     "refresh_work_identifier": context.work_item_identifier,
                 },
-                payload_schema_version=COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
             )
             return RetryWork(
                 inputs=(
@@ -331,6 +345,9 @@ async def _search_phase(
         delay_ns=0,
         reason={"kind": "continue_refresh", "next_stage": "items"},
         result={
+            "gallery_refresh_listing_identifiers": checkpoint.get(
+                "gallery_refresh_listing_identifiers", []
+            ),
             "stage": "search_complete",
             "search_work_identifier": search_work_identifier,
             "refreshed_search_run_record_identifier": refreshed,
@@ -338,44 +355,97 @@ async def _search_phase(
     )
 
 
-async def _item_phase(
+async def _stream_search_items(
     payload: RefreshSearchPayload,
-    refreshed_identifier: str,
+    search_work: dict[str, JsonValue],
     context: AttemptContext,
     dependencies: RefreshWorkerDependencies,
     *,
-    checkpoint: dict[str, JsonValue] | None = None,
-) -> WorkOutcome:
-    checkpoint = checkpoint or {}
-    database = dependencies.database
-    _, _, base = await database.get_record(payload.base_search_run_record_identifier)
-    _, _, refreshed = await database.get_record(refreshed_identifier)
-    base_ids = _search_listing_identifiers(base)
-    refreshed_ids = _search_listing_identifiers(refreshed)
-    scope_changed = search_scope_changed(
-        "facebook",
-        base.get("request") if isinstance(base, dict) else None,
-        payload.search.request.model_dump(mode="json"),
-    )
-    comparison_base_ids = () if scope_changed else base_ids
-    listing_ids = tuple(dict.fromkeys((*refreshed_ids, *comparison_base_ids)))[
-        : payload.maximum_items
-    ]
-    successful_results = await database.successful_facebook_item_page_results(listing_ids)
-    followup_plan = plan_item_page_followups(
-        (
-            SearchRunListingCandidates(
-                search_run_record_identifier=refreshed_identifier,
-                listing_identifiers=refreshed_ids,
-            ),
-            SearchRunListingCandidates(
-                search_run_record_identifier=payload.base_search_run_record_identifier,
-                listing_identifiers=comparison_base_ids,
-            ),
+    checkpoint: dict[str, JsonValue],
+) -> tuple[dict[str, JsonValue], bool]:
+    """Prefetch the final-order prefix, without treating an unfinished search as complete."""
+    result = search_work.get("result")
+    if not isinstance(result, dict):
+        return checkpoint, False
+    progress_identifier = result.get("progress_record_identifier")
+    if isinstance(progress_identifier, str):
+        kind, schema, progress = await dependencies.database.get_record(progress_identifier)
+        if (
+            kind
+            not in {
+                ("carl", "facebook", "search_stage_progress"),
+                ("carl", "facebook", "parallel_search_progress"),
+            }
+            or schema != 1
+        ):
+            raise ValueError("Search refresh has an invalid search progress record")
+        listing_ids = _search_listing_identifiers(progress)
+    else:
+        retry = result.get("partition_retry_checkpoint")
+        traversal = retry.get("traversal_state") if isinstance(retry, dict) else None
+        if not isinstance(traversal, dict):
+            return checkpoint, False
+        listing_ids = _search_listing_identifiers({"traversal": traversal})
+    # Never spend the item budget on the old baseline while new results can still arrive.
+    selected = tuple(dict.fromkeys(listing_ids))[: payload.maximum_items]
+    previous = checkpoint.get("streamed_item_listing_identifiers", [])
+    if not isinstance(previous, list) or not all(isinstance(value, str) for value in previous):
+        raise ValueError("Search refresh has invalid streamed item identifiers")
+    seen = set(previous)
+    remaining = tuple(identifier for identifier in selected if identifier not in seen)
+    batch = remaining[:32]
+    if not batch:
+        return checkpoint, False
+    successful = await dependencies.database.successful_facebook_item_page_results(batch)
+    latest: dict[str, SuccessfulItemPageResult] = {}
+    for saved in successful:
+        current = latest.get(saved.listing_id)
+        if current is None or (
+            saved.acquisition_completion_sequence,
+            saved.extraction_completion_sequence,
+        ) > (current.acquisition_completion_sequence, current.extraction_completion_sequence):
+            latest[saved.listing_id] = saved
+    requested = await _request_item_collections(
+        payload,
+        tuple(
+            ItemPageFollowupDecision(
+                listing_id=identifier,
+                search_run_record_identifiers=(),
+                latest_successful_result=latest.get(identifier),
+            )
+            for identifier in batch
         ),
-        successful_results,
-        maximum_items=payload.maximum_items,
+        context,
+        dependencies,
+        refreshed_identifier=None,
+        checkpoint=checkpoint,
     )
+    return {
+        **checkpoint,
+        "streamed_item_listing_identifiers": [*previous, *batch],
+        "gallery_refresh_listing_identifiers": sorted(requested.gallery_refresh_listings),
+    }, len(remaining) > len(batch)
+
+
+@dataclass(frozen=True, slots=True)
+class _ItemCollections:
+    identifiers: list[str]
+    listings: dict[str, str]
+    reused_results: list[SuccessfulItemPageResult]
+    gallery_refresh_listings: set[str]
+
+
+async def _request_item_collections(
+    payload: RefreshSearchPayload,
+    decisions: tuple[ItemPageFollowupDecision, ...],
+    context: AttemptContext,
+    dependencies: RefreshWorkerDependencies,
+    *,
+    refreshed_identifier: str | None,
+    checkpoint: dict[str, JsonValue],
+) -> _ItemCollections:
+    """Use the same durable requester for streamed and finalized search listings."""
+    database = dependencies.database
     collection_identifiers: list[str] = []
     collection_listings: dict[str, str] = {}
     reused_results: list[SuccessfulItemPageResult] = []
@@ -384,7 +454,7 @@ async def _item_phase(
         checkpoint.get("prior_image_collection_count", 0)
     )
     requested_by_listing: dict[str, tuple[str, ...]] = {}
-    for decision in followup_plan.decisions:
+    for decision in decisions:
         requested = await database.requested_work_identifiers(
             requester_kind=("carl", "facebook", "search_refresh", "item"),
             requester_identifier=_stable_identifier(
@@ -398,7 +468,7 @@ async def _item_phase(
         await _expired_galleries_needing_refresh(
             tuple(
                 decision.latest_successful_result
-                for decision in followup_plan.decisions
+                for decision in decisions
                 if decision.latest_successful_result is not None
                 and not requested_by_listing[decision.listing_id]
             ),
@@ -408,7 +478,7 @@ async def _item_phase(
         else frozenset()
     )
     headers: tuple[Header, ...] | None = None
-    for decision in followup_plan.decisions:
+    for decision in decisions:
         listing_identifier = decision.listing_id
         requester_identifier = _stable_identifier(
             context.work_item_identifier, "item_requester", listing_identifier
@@ -458,7 +528,11 @@ async def _item_phase(
                 "listing_identifier": listing_identifier,
                 "search_refresh_work_identifier": context.work_item_identifier,
                 "base_search_run_record_identifier": payload.base_search_run_record_identifier,
-                "refreshed_search_run_record_identifier": refreshed_identifier,
+                **(
+                    {"refreshed_search_run_record_identifier": refreshed_identifier}
+                    if refreshed_identifier is not None
+                    else {"search_work_identifier": payload.search_work_identifier}
+                ),
                 "reason": "expired_gallery" if refresh_gallery else "missing_item_page",
             },
         )
@@ -511,6 +585,62 @@ async def _item_phase(
             )
         collection_identifiers.append(requested_identifier)
         collection_listings[requested_identifier] = listing_identifier
+    return _ItemCollections(
+        collection_identifiers, collection_listings, reused_results, gallery_refresh_listings
+    )
+
+
+async def _item_phase(
+    payload: RefreshSearchPayload,
+    refreshed_identifier: str,
+    context: AttemptContext,
+    dependencies: RefreshWorkerDependencies,
+    *,
+    checkpoint: dict[str, JsonValue] | None = None,
+) -> WorkOutcome:
+    checkpoint = checkpoint or {}
+    database = dependencies.database
+    _, _, base = await database.get_record(payload.base_search_run_record_identifier)
+    _, _, refreshed = await database.get_record(refreshed_identifier)
+    base_ids = _search_listing_identifiers(base)
+    refreshed_ids = _search_listing_identifiers(refreshed)
+    scope_changed = search_scope_changed(
+        "facebook",
+        base.get("request") if isinstance(base, dict) else None,
+        payload.search.request.model_dump(mode="json"),
+    )
+    partial_search = isinstance(refreshed, dict) and refreshed.get("partial_failure") is not None
+    comparison_base_ids = () if scope_changed else base_ids
+    listing_ids = tuple(dict.fromkeys((*refreshed_ids, *comparison_base_ids)))[
+        : payload.maximum_items
+    ]
+    successful_results = await database.successful_facebook_item_page_results(listing_ids)
+    followup_plan = plan_item_page_followups(
+        (
+            SearchRunListingCandidates(
+                search_run_record_identifier=refreshed_identifier,
+                listing_identifiers=refreshed_ids,
+            ),
+            SearchRunListingCandidates(
+                search_run_record_identifier=payload.base_search_run_record_identifier,
+                listing_identifiers=comparison_base_ids,
+            ),
+        ),
+        successful_results,
+        maximum_items=payload.maximum_items,
+    )
+    requested = await _request_item_collections(
+        payload,
+        followup_plan.decisions,
+        context,
+        dependencies,
+        refreshed_identifier=refreshed_identifier,
+        checkpoint=checkpoint,
+    )
+    collection_identifiers = requested.identifiers
+    collection_listings = requested.listings
+    reused_results = requested.reused_results
+    gallery_refresh_listings = requested.gallery_refresh_listings
     collections = await _works(database, tuple(collection_identifiers))
     if _unfinished(collections):
         return RetryWork(
@@ -652,11 +782,22 @@ async def _item_phase(
             "absent_from_refresh_listing_identifiers": list(
                 identifier
                 for identifier in comparison_base_ids
-                if identifier not in set(refreshed_ids)
+                if not partial_search and identifier not in set(refreshed_ids)
             ),
-            "search_scope_comparison_valid": not scope_changed,
+            "search_scope_comparison_valid": not scope_changed and not partial_search,
             "search_scope_changed": scope_changed,
-            "comparison_warnings": ["search_scope_changed"] if scope_changed else [],
+            "comparison_warnings": [
+                *(["search_scope_changed"] if scope_changed else []),
+                *(["partial_search_results"] if partial_search else []),
+            ],
+            **(
+                {
+                    "search_partial_failure": refreshed.get("partial_failure"),
+                    "search_coverage": refreshed.get("search_coverage"),
+                }
+                if partial_search and isinstance(refreshed, dict)
+                else {}
+            ),
             "reused_successful_item_pages": len(reused_results),
             "gallery_refresh_listing_identifiers": sorted(gallery_refresh_listings),
             "gallery_refresh_failures": gallery_failed,
@@ -695,7 +836,9 @@ async def _expired_galleries_needing_refresh(
                 expired[offset : offset + 1000]
             )
         )
-    saved = await validate_saved_image_results(dependencies.database, tuple(candidates.items()))
+    saved = await validate_saved_image_results(
+        dependencies.database, tuple(candidates.items()), references=expired
+    )
     plan = plan_image_followups(
         expired, _saved_image_candidates(saved), len(expired), observed_at_utc_ns=now
     )
@@ -846,7 +989,9 @@ async def _image_phase(
                         published_before_record_identifier=plan_identifier,
                     )
                 )
-            saved = await validate_saved_image_results(database, tuple(candidates.items()))
+            saved = await validate_saved_image_results(
+                database, tuple(candidates.items()), references=tuple(references)
+            )
             plan = plan_image_followups(
                 tuple(references),
                 _saved_image_candidates(saved),
@@ -989,7 +1134,9 @@ async def _image_phase(
             configured_maximum_images = len(
                 {reference.rendition_identity for reference in references}
             )
-        saved_before_resumption = await database.saved_facebook_image_renditions()
+        saved_before_resumption = await database.saved_facebook_image_renditions(
+            tuple((reference.photo_id, reference.original_url) for reference in references)
+        )
         pending_extractions = await database.pending_facebook_image_extractions()
         resumed_keys: set[tuple[str | None, str]] = set()
         resumed_identifiers: list[str] = []
@@ -1026,7 +1173,9 @@ async def _image_phase(
                 )
             )
         saved_candidates = _saved_image_candidates(
-            await validate_saved_image_results(database, tuple(saved_values.items()))
+            await validate_saved_image_results(
+                database, tuple(saved_values.items()), references=tuple(references)
+            )
         )
         maximum_images = max(0, configured_maximum_images - len(resumed_keys))
         plan = plan_image_followups(
@@ -1212,8 +1361,27 @@ async def _image_phase(
                 ended_at_utc=_utc_text(dependencies.utc_now_ns()),
                 duration_ns=max(0, dependencies.monotonic_ns() - reuse_started_monotonic_ns),
             )
-    collection_identifiers: list[str] = []
-    for entries in selected:
+    intake_offset = checkpoint.get("image_intake_offset", 0)
+    if type(intake_offset) is not int or not 0 <= intake_offset <= len(selected):
+        raise ValueError("Invalid refresh image intake cursor")
+    saved_collections = checkpoint.get("image_collection_work_identifiers", [])
+    if not isinstance(saved_collections, list) or not all(
+        isinstance(identifier, str) for identifier in saved_collections
+    ):
+        raise ValueError("Invalid refresh image intake work identifiers")
+    collection_identifiers = list(dict.fromkeys(cast(list[str], saved_collections)))
+    collection_identifier_set = set(collection_identifiers)
+    prior_expired_count = checkpoint.get("image_intake_expired_rendition_count", 0)
+    if type(prior_expired_count) is not int or prior_expired_count < 0:
+        raise ValueError("Invalid refresh image intake expiration count")
+    initial_expired_count = len(expired_renditions_skipped)
+    gallery_stale_listings.update(
+        identifier
+        for identifier in checkpoint.get("gallery_stale_listing_identifiers", [])
+        if isinstance(identifier, str)
+    )
+    intake_end = min(intake_offset + _IMAGE_INTAKE_BATCH_SIZE, len(selected))
+    for entries in selected[intake_offset:intake_end]:
         reference_identifier, reference = entries[0]
         requester_identifier = _stable_identifier(
             context.work_item_identifier,
@@ -1267,7 +1435,24 @@ async def _image_phase(
                 ),
                 not_before_utc_ns=0,
             )
-            enqueued = await database.enqueue_work(
+            gallery_requests = (
+                (
+                    WorkRequester(
+                        parent_work_identifier=context.work_item_identifier,
+                        request_identifier=dependencies.new_identifier(),
+                        kind=("carl", "facebook", "gallery_image_reference"),
+                        identifier=gallery_reference_identifier,
+                        context={
+                            "listing_id": image_reference.listing_id,
+                            "image_followup_plan_record_identifier": plan_identifier,
+                            "search_refresh_work_identifier": context.work_item_identifier,
+                        },
+                    ),
+                    dependencies.new_identifier(),
+                )
+                for gallery_reference_identifier, image_reference in entries
+            )
+            enqueued = await database.enqueue_work_with_requests(
                 definition,
                 WorkRequester(
                     parent_work_identifier=context.work_item_identifier,
@@ -1282,36 +1467,48 @@ async def _image_phase(
                 ),
                 event_identifier=dependencies.new_identifier(),
                 enqueued_at_utc_ns=dependencies.utc_now_ns(),
+                additional_requests=tuple(islice(gallery_requests, 31)),
             )
             collection_identifier = enqueued.work_item_identifier
-            for gallery_reference_identifier, image_reference in entries:
-                _ = await database.enqueue_work(
-                    definition,
-                    WorkRequester(
-                        parent_work_identifier=context.work_item_identifier,
-                        request_identifier=dependencies.new_identifier(),
-                        kind=("carl", "facebook", "gallery_image_reference"),
-                        identifier=gallery_reference_identifier,
-                        context={
-                            "listing_id": image_reference.listing_id,
-                            "image_followup_plan_record_identifier": plan_identifier,
-                            "search_refresh_work_identifier": context.work_item_identifier,
-                        },
-                    ),
-                    event_identifier=dependencies.new_identifier(),
-                    enqueued_at_utc_ns=dependencies.utc_now_ns(),
+            # Large galleries retain the same per-reference audit edges without
+            # exceeding the bounded atomic intake command.
+            for requester, event_identifier in gallery_requests:
+                await database.attach_work_request(
+                    collection_identifier,
+                    requester,
+                    event_identifier=event_identifier,
+                    requested_at_utc_ns=dependencies.utc_now_ns(),
                 )
             requested_identifier = collection_identifier
-        collection_identifiers.append(requested_identifier)
-    collections = await _works(database, tuple(collection_identifiers))
+        if requested_identifier not in collection_identifier_set:
+            collection_identifiers.append(requested_identifier)
+            collection_identifier_set.add(requested_identifier)
+    expired_count = len(expired_renditions_skipped) + prior_expired_count
     gallery_status = {
         "gallery_state": "stale" if gallery_stale_listings else "current",
         "gallery_stale_listing_identifiers": sorted(gallery_stale_listings),
-        "expired_image_renditions_skipped": len(expired_renditions_skipped),
+        "expired_image_renditions_skipped": expired_count,
         "gallery_warnings": ["expired_gallery_urls_require_item_refresh"]
         if gallery_stale_listings
         else [],
     }
+    checkpoint = {
+        **checkpoint,
+        "image_followup_plan_record_identifier": plan_identifier,
+        "image_intake_offset": intake_end,
+        "image_intake_complete": intake_end == len(selected),
+        "image_intake_expired_rendition_count": (
+            prior_expired_count + len(expired_renditions_skipped) - initial_expired_count
+        ),
+        "image_collection_work_identifiers": collection_identifiers,
+    }
+    if intake_end < len(selected):
+        return RetryWork(
+            delay_ns=0,
+            reason={"kind": "continue_refresh", "next_stage": "images"},
+            result={**checkpoint, "stage": "collecting_images", **gallery_status},
+        )
+    collections = await _works(database, tuple(collection_identifiers))
     if _unfinished(collections):
         return RetryWork(
             delay_ns=_CHILD_WAIT_DELAY_NS,
@@ -1392,7 +1589,7 @@ async def _image_phase(
             if item_failures
             + failed
             + resumed_failed
-            + len(expired_renditions_skipped)
+            + expired_count
             + int(checkpoint.get("gallery_refresh_failures", 0))
             == 0
             else "completed_with_failures"
@@ -1456,7 +1653,7 @@ def build_refresh_worker_registry(
         stage = checkpoint.get("stage")
         refreshed_identifier = checkpoint.get("refreshed_search_run_record_identifier")
         if stage in {"collecting_search", "search_failed"}:
-            return await _search_phase(payload, context, dependencies)
+            return await _search_phase(payload, context, dependencies, checkpoint=checkpoint)
         if stage in {"search_complete", "collecting_items", "extracting_items"} and isinstance(
             refreshed_identifier, str
         ):
@@ -1469,10 +1666,30 @@ def build_refresh_worker_registry(
             )
         if stage in {
             "items_complete",
+            "queueing_routes",
             "extracting_resumed_images",
             "collecting_images",
             "extracting_images",
         }:
+            if (
+                payload.workspace_record_identifier is not None
+                and stage in {"items_complete", "queueing_routes"}
+                and checkpoint.get("route_refresh_queue_complete") is not True
+                and isinstance(refreshed_identifier, str)
+            ):
+                _, _, refreshed = await dependencies.database.get_record(refreshed_identifier)
+                listings = _search_listing_identifiers(refreshed)
+                return await queue_workspace_refresh_routes(
+                    database=dependencies.database,
+                    workspace_identifier=payload.workspace_record_identifier,
+                    refreshed_search_run_identifier=refreshed_identifier,
+                    listing_identifiers=listings,
+                    maximum_items=payload.maximum_items,
+                    checkpoint=checkpoint,
+                    context=context,
+                    new_identifier=dependencies.new_identifier,
+                    utc_now_ns=dependencies.utc_now_ns,
+                )
             return await _image_phase(
                 payload,
                 checkpoint,

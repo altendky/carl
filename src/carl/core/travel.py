@@ -79,9 +79,36 @@ class TravelFilters(StrictModel):
         )
 
 
+def travel_estimate_outside_coverage(estimate: TravelEstimate | None) -> bool:
+    """A provider settled this route outside its configured dataset coverage."""
+    return (
+        estimate is not None
+        and estimate.status == "unavailable"
+        and estimate.unavailable_reason == "location_outside_coverage"
+    )
+
+
+def travel_estimate_is_current(estimate: TravelEstimate, *, now_utc_ns: int) -> bool:
+    """Keep scope-matched coverage decisions, including historical short TTLs.
+
+    Callers must first match the origin/provider/dataset and destination identities.
+    Outside coverage is a settled result for those inputs rather than a transient
+    provider failure. A changed routing dataset or listing location selects another
+    identity and can be computed independently.
+    """
+    if travel_estimate_outside_coverage(estimate):
+        return True
+    return (
+        estimate.expires_at_utc is not None
+        and datetime.fromisoformat(estimate.expires_at_utc).timestamp() > now_utc_ns / 1_000_000_000
+    )
+
+
 def travel_matches_filters(estimate: TravelEstimate | None, filters: TravelFilters) -> bool:
     if not filters.active:
         return True
+    if travel_estimate_outside_coverage(estimate):
+        return False
     if estimate is None or estimate.status != "ready":
         return filters.include_unknown
     if estimate.distance_meters is None or estimate.duration_seconds is None:
@@ -96,6 +123,10 @@ def travel_matches_filters(estimate: TravelEstimate | None, filters: TravelFilte
 
 
 class TravelService(Protocol):
+    async def cached_origin_identity(self) -> str | None:
+        """Read an origin identity without starting geocoding or routing work."""
+        ...
+
     async def origin_identity(self) -> str:
         """Return the effective origin/provider identity for cursor scoping."""
         ...

@@ -25,13 +25,14 @@ from carl._tests.test_facebook_search_workers import (
     _session_bootstrap,
     _Stream,
 )
+from carl._tests.test_stage_storage import _enqueue
 from carl.core.composed_projection import (
     ComposedListingFilters,
     GetComposedListingRequest,
     ListComposedSearchRequest,
     ListingStatus,
 )
-from carl.core.facebook_refresh import RefreshSearchPayload
+from carl.core.facebook_refresh import REFRESH_SEARCH_WORK_KIND, RefreshSearchPayload
 from carl.core.facebook_search import (
     CursorSearchTraversalStrategy,
     OverlappingPricePartitionSearchTraversalStrategy,
@@ -336,6 +337,7 @@ class _Harness:
     async def parent(self, database: Database, work_identifier: str) -> WorkOutcome:
         child = await database.work(work_identifier)
         payload = CollectSearchPayload.model_validate_json(json.dumps(child["payload"]))
+        await _enqueue(database, "refresh-parent", kind=REFRESH_SEARCH_WORK_KIND)
         return await _search_phase(
             RefreshSearchPayload(
                 base_search_run_record_identifier="source-search-run",

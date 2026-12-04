@@ -37,6 +37,7 @@ from carl.core.network_defaults import (
 )
 from carl.core.travel import TravelEstimate, TravelFilters
 from carl.core.work import WorkState
+from carl.core.workspace_listing_filters import WorkspaceListingIndexSummary
 
 CREATE_REVIEW_WORKSPACE = ComponentId(("carl", "review", "create", "workspace"))
 RENAME_REVIEW_WORKSPACE = ComponentId(("carl", "review", "rename", "workspace"))
@@ -482,20 +483,53 @@ class ListWorkspaceListingsRequest(StrictModel):
         ge=0,
         le=10,
         deprecated=True,
-        description="Accepted for compatibility; compact rows return gallery counts only.",
+        description="Accepted for compatibility; index rows omit exact gallery counts. Use get_workspace_listing for gallery evidence.",
     )
     maximum_analyses_per_listing: int = Field(
         default=1,
         ge=0,
         le=5,
         deprecated=True,
-        description="Accepted for compatibility; compact rows return analysis presence only.",
+        description="Accepted for compatibility; index rows load analysis presence only for an explicit analysis filter. Use get_workspace_listing for analyses.",
     )
     maximum_observations_per_listing: int = Field(default=100, ge=100, le=100)
-    maximum_candidate_listings_examined: int = Field(default=2_500, ge=1, le=10_000)
+    maximum_candidate_listings_examined: int = Field(
+        default=500,
+        ge=1,
+        le=10_000,
+        description="At most 500 candidates are hydrated per call; larger legacy values are accepted and capped. Follow next_cursor when the scan stops early.",
+    )
     page_size: int = Field(default=25, ge=1, le=100)
     cursor: str | None = None
     include_travel: bool = True
+    text_query: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="Literal case-insensitive substring in retained title, location or condition browsing text.",
+    )
+    location_query: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="Literal case-insensitive substring in retained location text, combined with other filters.",
+    )
+    include_preview_images: bool = Field(
+        default=False,
+        description="Include bounded preview URLs in index rows; exact listing reads retain full galleries.",
+    )
+    maximum_scan_seconds: float = Field(default=10.0, gt=0, le=30)
+    response_byte_budget: int = Field(default=18_000, ge=4_096, le=32_000)
+
+    @field_validator("text_query", "location_query")
+    @classmethod
+    def validate_index_queries(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("Listing text filters must contain visible text")
+        return value
 
 
 class WorkspaceListingSummary(StrictModel):
@@ -528,8 +562,20 @@ class WorkspaceListingPage(StrictModel):
     older_ancestry_truncated: bool
     examined_candidate_listing_count: int = Field(ge=0, le=10_000)
     candidate_examination_limit_reached: bool
-    listings: tuple[WorkspaceListingSummary, ...] = Field(max_length=100)
+    listings: tuple[WorkspaceListingIndexSummary, ...] = Field(max_length=100)
     next_cursor: str | None
+    has_more: bool = False
+    scan_stop_reason: (
+        Literal["page_full", "candidate_limit", "time_limit", "response_byte_limit", "exhausted"]
+        | None
+    ) = None
+    elapsed_seconds: float = Field(default=0, ge=0)
+    response_bytes: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def derive_listing_continuation(self) -> WorkspaceListingPage:
+        object.__setattr__(self, "has_more", self.next_cursor is not None)
+        return self
 
 
 class GetWorkspaceListingRequest(StrictModel):
@@ -542,7 +588,7 @@ class GetWorkspaceListingRequest(StrictModel):
     include_travel: bool = True
     compact: bool = Field(
         default=False,
-        description="Return scalar values and deduplicated sellers without repeated evidence or prior snapshots.",
+        description="Return scalar values, requested gallery images, and deduplicated sellers without repeated evidence or prior snapshots.",
     )
 
 
@@ -566,9 +612,15 @@ class ListingReviewRecord(StrictModel):
         return value
 
 
+class ReviewProjectionRevisionReference(StrictModel):
+    """A compact revision is resolved against an immutable stored review batch."""
+
+    aggregate_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class ListingReviewInput(StrictModel):
     listing_identifier: str = Field(pattern=LISTING_IDENTIFIER_PATTERN)
-    projection_revision: ProjectionRevision
+    projection_revision: ProjectionRevision | ReviewProjectionRevisionReference
     inspected: bool = True
     disposition: ReviewDisposition | None = None
     note: str | None = Field(default=None, max_length=4_000)
@@ -614,10 +666,15 @@ class RecordListingReviewsRequest(StrictModel):
 
     @model_validator(mode="after")
     def validate_claim_fence(self) -> RecordListingReviewsRequest:
-        if (self.claim_token is None) != (self.claim_owner_identifier is None):
-            raise ValueError("Claim token and owner must be provided together")
-        if self.claim_token is not None and self.batch_record_identifier is None:
+        if (
+            self.claim_token is not None or self.claim_owner_identifier is not None
+        ) and self.batch_record_identifier is None:
             raise ValueError("Claim credentials require a review batch")
+        if self.batch_record_identifier is None and any(
+            isinstance(review.projection_revision, ReviewProjectionRevisionReference)
+            for review in self.reviews
+        ):
+            raise ValueError("An aggregate-only review revision requires a review batch")
         return self
 
 
@@ -669,6 +726,28 @@ class RecordWorkspaceBulkReviewRequest(StrictModel):
         Annotated[str, Field(pattern=LISTING_IDENTIFIER_PATTERN)]
     ] = Field(default=(), max_length=10_000, json_schema_extra={"uniqueItems": True})
     maximum_candidate_listings_examined: int = Field(default=10_000, ge=1, le=10_000)
+    claim_token: str | None = Field(
+        default=None,
+        min_length=1,
+        description="The active lease.claim_token from acquire_review_batch. Restricts every selection, including workspace, to the token's active claim members; no listings outside that claim are recorded. The owner may be supplied for an additional exact ownership check.",
+    )
+    claim_owner_identifier: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="The active lease.owner_identifier. With claim_token, checks that exact claim's owner. Supplied alone, restricts the selection to members of all your active claims in this workspace. Without either claim credential, the whole bounded selection is used.",
+    )
+
+    @model_validator(mode="after")
+    def validate_claim_credentials(self) -> RecordWorkspaceBulkReviewRequest:
+        if self.claim_token is not None and self.claim_token != self.claim_token.strip():
+            raise ValueError("The claim token must be trimmed")
+        if (
+            self.claim_owner_identifier is not None
+            and self.claim_owner_identifier != self.claim_owner_identifier.strip()
+        ):
+            raise ValueError("The claim owner identifier must be trimmed")
+        return self
 
     @field_validator("request_identifier")
     @classmethod
@@ -782,6 +861,32 @@ class ReviewBatch(StrictModel):
     items: tuple[ReviewBatchItem, ...] = Field(max_length=100)
     next_cursor: str | None
     scanned_page_count: int = Field(ge=1)
+    has_more: bool = Field(
+        default=False,
+        description="More workspace candidates remain; continue with next_cursor even when this batch is empty.",
+    )
+    scan_stop_reason: Literal["batch_full", "scan_limit", "exhausted"] | None = None
+    travel_estimate_missing_count: int = Field(
+        default=0,
+        ge=0,
+        description="Missing or expired routes among scanned status/price-matching candidates before review-state and claim filtering; can include reviewed or claimed listings. Not a workspace-wide total or eligible-item count.",
+    )
+    travel_estimate_unavailable_count: int = Field(default=0, ge=0)
+    route_refresh_required: bool = False
+    travel_refresh_hint: str | None = None
+    travel_refresh_listing_identifiers: tuple[
+        Annotated[str, Field(pattern=LISTING_IDENTIFIER_PATTERN)], ...
+    ] = Field(default=(), max_length=100)
+    travel_refresh_listings_truncated: bool = False
+    travel_refresh_next_cursor: str | None = Field(
+        default=None,
+        description="Continue route-refresh suggestions with acquire_review_batch.cursor and a new request_identifier, preserving travel filters; independent of whether review items remain.",
+    )
+
+    @model_validator(mode="after")
+    def derive_continuation(self) -> ReviewBatch:
+        object.__setattr__(self, "has_more", self.next_cursor is not None)
+        return self
 
 
 class ReviewClaimLease(StrictModel):
@@ -809,6 +914,15 @@ class ReviewClaimLease(StrictModel):
 class ReviewBatchAcquisition(StrictModel):
     batch: ReviewBatch
     lease: ReviewClaimLease | None
+    has_more: bool = Field(
+        default=False,
+        description="More workspace candidates remain; continue using batch.next_cursor.",
+    )
+
+    @model_validator(mode="after")
+    def derive_continuation(self) -> ReviewBatchAcquisition:
+        object.__setattr__(self, "has_more", self.batch.next_cursor is not None)
+        return self
 
 
 class RenewReviewClaimRequest(StrictModel):
@@ -840,7 +954,7 @@ class ReleaseReviewClaimRequest(StrictModel):
 
 class ReleaseReviewClaimResult(StrictModel):
     claim_token: str = Field(min_length=1)
-    released_listing_count: int = Field(ge=1, le=100)
+    released_listing_count: int = Field(ge=0, le=100)
     released_at_utc_ns: int = Field(ge=0)
 
 
@@ -1028,6 +1142,14 @@ def review_mutation_request_sha256(action: str, request: StrictModel) -> str:
     """Hash one validated caller intent independently of generated mutation results."""
 
     request_value = request.model_dump(mode="json", exclude={"request_identifier"})
+    if (
+        action == "record_workspace_bulk_review"
+        and request_value.get("claim_token") is None
+        and request_value.get("claim_owner_identifier") is None
+    ):
+        # Existing unclaimed bulk commands retain their replay identity.
+        request_value.pop("claim_token", None)
+        request_value.pop("claim_owner_identifier", None)
     if request_value.get("compact") is False:
         # Preserve replay identities created before compact responses existed.
         request_value.pop("compact")

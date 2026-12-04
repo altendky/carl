@@ -77,30 +77,35 @@ class StagePolicy:
     epoch: str = field(default_factory=lambda: str(uuid4()))
     generation: int = 0
     requested: int = 0
-    available: bool = True
+    available: bool = False
     wake: anyio.Event = field(default_factory=anyio.Event)
 
     def request(self) -> int:
-        self.requested = self.generation + 1
+        self.requested = max(self.requested, self.generation) + 1
+        self.available = False
         self.wake.set()
         return self.requested
 
     async def run(self) -> None:
-        """One coalescing probe task also resumes a persisted database outage."""
+        """Probe on failures and outage deadlines, without healthy-state polling writes."""
         while True:
+            event = self.wake
             requested = self.requested
-            self.available = await self.monitor.available(after_failure=requested > self.generation)
+            available = await self.monitor.available(after_failure=requested > self.generation)
             self.generation = max(self.generation, requested)
-            event, self.wake = self.wake, anyio.Event()
-            with anyio.move_on_after(1):
+            self.available = available and self.requested <= self.generation
+            if self.available:
                 await event.wait()
+            else:
+                with anyio.move_on_after(PROBE_INTERVAL_NS / 1_000_000_000):
+                    await event.wait()
+            self.wake = anyio.Event()
 
     async def review(self, payload: _Review, context: StageAttemptContext) -> StageHandlerResult:
         stage = await self.monitor.database.stage(context.stage_identifier)
         if payload.epoch != self.epoch:
             payload = payload.model_copy(update={"epoch": self.epoch, "generation": self.request()})
         if payload.generation > self.generation:
-            self.request()
             return WaitWork(
                 continuation=stage.model_copy(
                     update={
@@ -135,12 +140,22 @@ class StagePolicy:
     async def transform(
         self, execution: StageExecution, result: StageHandlerResult
     ) -> StageHandlerResult:
+        return await self.transform_phase(
+            execution.lease.work_lease.kind, execution.lease.definition, result
+        )
+
+    async def transform_phase(
+        self,
+        work_kind: tuple[str, ...],
+        definition: StageDefinition,
+        result: StageHandlerResult,
+    ) -> StageHandlerResult:
+        """Apply outcome policy without requiring an expiring execution lease."""
         outcome = result.outcome if isinstance(result, StagePublication) else result
-        work = execution.lease.work_lease
         if (
-            execution.lease.definition.kind == _REVIEW
+            definition.kind == _REVIEW
             or isinstance(outcome, WaitWork)
-            or not network_work_kind(work.kind)
+            or not network_work_kind(work_kind)
             or not connectivity_failure(outcome)
         ):
             return result
@@ -156,7 +171,7 @@ class StagePolicy:
             ),
             artifacts=outcome.artifacts,
             outputs=outcome.outputs,
-            continuation=execution.lease.definition.model_copy(
+            continuation=definition.model_copy(
                 update={
                     "identifier": str(uuid4()),
                     "kind": _REVIEW,

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, cast
 
 from carl.core.json import decode_json, encode_json
+from carl.core.models import JsonValue
 
 if TYPE_CHECKING:
     from apsw import Connection
@@ -220,3 +221,88 @@ def drain_source(connection: Connection, child: str, limit: int, now: int) -> tu
         (revision, phase, ticket(connection), child),
     )
     return used, woke
+
+
+def _watermark(connection: Connection) -> int:
+    row = connection.execute(
+        "SELECT revision FROM work_progress_clock WHERE singleton=1"
+    ).fetchone()
+    assert row is not None
+    return cast(int, row[0])
+
+
+def publish_consumer_edge(connection: Connection, request: str, now: int) -> None:
+    row = connection.execute(
+        "SELECT work_item_id,requester_kind_parts_json,requester_identifier,context_json,parent_work_identifier FROM work_requests WHERE id=?",
+        (request,),
+    ).fetchone()
+    if row is None:
+        return
+    child, kind_json, identifier = (str(row[0]), str(row[1]), str(row[2]))
+    kind = tuple(cast(list[str], decode_json(kind_json)))
+    context = decode_json(str(row[3]))
+    context = cast(dict[str, JsonValue], context) if isinstance(context, dict) else {}
+    parent = None if row[4] is None else str(row[4])
+    if parent is None and kind == ("carl", "http", "acquisition"):
+        operation = context.get("operation_identifier")
+        if isinstance(operation, str):
+            owner = connection.execute(
+                "SELECT work_item_id FROM work_operations WHERE operation_id=?", (operation,)
+            ).fetchone()
+            parent = None if owner is None else str(owner[0])
+    known = kind[:3] in {
+        ("carl", "facebook", "search_refresh"),
+        ("carl", "ebay", "search_refresh"),
+        ("carl", "facebook", "listing_details"),
+        ("carl", "marketplace", "pipeline_listing"),
+    } or kind in {
+        ("carl", "facebook", "analysis_batch"),
+        ("carl", "ebay", "followup"),
+        ("carl", "marketplace", "pipeline_details"),
+        ("carl", "marketplace", "pipeline_analysis"),
+    }
+    if parent is None and known:
+        candidates = [
+            context.get("listing_details_work_identifier"),
+            context.get("search_refresh_work_identifier"),
+            identifier,
+            context.get("root_work_identifier"),
+        ]
+        for candidate in candidates:
+            if (
+                isinstance(candidate, str)
+                and candidate != child
+                and (
+                    connection.execute(
+                        "SELECT 1 FROM work_items WHERE id=?", (candidate,)
+                    ).fetchone()
+                    is not None
+                )
+            ):
+                parent = candidate
+                break
+    if parent is None and kind == ("carl", "facebook", "gallery_image_reference"):
+        for key in ("listing_details_work_identifier", "search_refresh_work_identifier"):
+            candidate = context.get(key)
+            if (
+                isinstance(candidate, str)
+                and candidate != child
+                and (
+                    connection.execute(
+                        "SELECT 1 FROM work_items WHERE id=?", (candidate,)
+                    ).fetchone()
+                    is not None
+                )
+            ):
+                parent = candidate
+                break
+    if parent is None or parent == child:
+        return
+    _ = connection.execute(
+        "INSERT OR IGNORE INTO work_consumer_edges VALUES(?,?,?)", (parent, kind_json, child)
+    )
+    if connection.changes():
+        _ = connection.execute(
+            "UPDATE work_progress_clock SET revision=revision+1 WHERE singleton=1"
+        )
+        _ = group_progress(connection, parent, kind_json, _watermark(connection), now)

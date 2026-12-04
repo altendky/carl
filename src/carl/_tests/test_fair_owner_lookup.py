@@ -121,7 +121,7 @@ async def test_child_inherits_stored_keys_with_one_parent_lookup(
         assert await database.work_scheduling("parent") == expected
 
 
-async def test_existing_child_still_checks_parent_with_four_native_handoffs(
+async def test_existing_child_still_checks_parent_with_one_native_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     calls = 0
@@ -148,7 +148,7 @@ async def test_existing_child_still_checks_parent_with_four_native_handoffs(
                 await fair.assign_owner(connection, "child", _request("another-request"))
             finally:
                 counting = False
-        assert calls == 4  # One parent row and one existing-child row, execute/fetch each.
+        assert calls == 1  # Both parent and existing-child checks share one callback.
         assert await database.work_scheduling("child") == before
 
 
@@ -229,7 +229,9 @@ async def test_charge_preserves_stored_sequences_and_rollback_with_one_owner_rea
                 finally:
                     counting = False
                 assert admission.sequence == 1 and admission.scheduling == expected
-                assert calls == (14 if mode == "unowned" else 12)
+                assert (
+                    calls == 10
+                )  # Native owner lookup and service projection each use one callback.
                 raise _Abort
         assert await database.fair_admissions("test-host") == ()
         async with database._connections.writer() as connection:

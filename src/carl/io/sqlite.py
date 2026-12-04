@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import stat
 from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,6 +58,7 @@ from carl.core.ebay import (
     collect_ebay_search_work,
 )
 from carl.core.ebay_analysis import EbayAnalyzeItemPayload
+from carl.core.executions import LogicalExecutionSnapshot
 from carl.core.facebook import FacebookItemResponseKind
 from carl.core.facebook_images import (
     COLLECT_IMAGE_WORK_KIND,
@@ -204,8 +206,11 @@ from carl.io import (
     fair_eligibility,
     fair_gate,
     lease_fences_native,
+    logical_execution_storage,
+    logical_status,
     stage_claim,
     stage_suspend,
+    work_intake_native,
 )
 from carl.io import fair_scheduling as fair_sql
 from carl.io import scheduler_activity as scheduler_sql
@@ -215,6 +220,8 @@ from carl.route_cutover import rebuild_work_definition
 
 if TYPE_CHECKING:
     from apsw import AsyncConnection
+
+    from carl.io.execution_owner import ExecutionOwnerLease
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,9 +245,21 @@ DATABASE_SCHEMA = StorageSchemaIdentity(
     namespace=Namespace.CARL,
     domain=Domain.STORAGE,
     backend=StorageBackend.SQLITE,
-    version=24,
+    version=30,
 )
 
+_V29_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 29})
+_V29_SCHEMA_DEFINITION_SHA256 = "6b503bb09259b022a5be6566f4d4a4a396d5a6212f38d928ec6982cbfc4a68b3"
+_V28_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 28})
+_V28_SCHEMA_DEFINITION_SHA256 = "34d36d27c427c45af56408f5d5e860befceb69dbc6a0ec9619a0c62fb6132f10"
+_V27_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 27})
+_V27_SCHEMA_DEFINITION_SHA256 = "162522aaf26c60124e8be3784cde104b3569f5d2f792516a146dad21f239d77d"
+_V26_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 26})
+_V26_SCHEMA_DEFINITION_SHA256 = "b4d07d46059bedc4c8df0b5adf8eeb838b68a3bd2dd90447eca3d990f55d76b4"
+_V25_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 25})
+_V25_SCHEMA_DEFINITION_SHA256 = "a6b2c6948d70bfdfcdda5fb619c8637a1389f4358195a8d60994b1050ca2f565"
+_V24_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 24})
+_V24_SCHEMA_DEFINITION_SHA256 = "09f56b09172cd81b513c8bb28ce55c2b5c9cb0fc6be56212ce78f29f6ac5693f"
 _V23_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 23})
 _V23_SCHEMA_DEFINITION_SHA256 = "a4d3c6e84c5bf3c3fe46e898fc6bd20a7b80b032883fc6e4cb57c0a72085302a"
 _V22_DATABASE_SCHEMA = DATABASE_SCHEMA.model_copy(update={"version": 22})
@@ -296,6 +315,53 @@ WHERE state='completed' AND acquisition_resource_identity_json IS NOT NULL;
 CREATE INDEX IF NOT EXISTS work_events_terminal_time
 ON work_events(recorded_at_utc_ns, work_item_id, event_kind)
 WHERE event_kind IN ('completed', 'terminal_failure', 'cancelled');
+"""
+
+_REFRESH_CONTEXT_INDEXES = """
+CREATE INDEX IF NOT EXISTS work_requests_refresh_work
+ON work_requests(json_extract(context_json, '$.search_refresh_work_identifier'),
+                 requester_kind_parts_json, work_item_id)
+WHERE json_extract(context_json, '$.search_refresh_work_identifier') IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS work_requests_refresh_run
+ON work_requests(json_extract(context_json, '$.refreshed_search_run_record_identifier'),
+                 requester_kind_parts_json, work_item_id)
+WHERE json_extract(context_json, '$.refreshed_search_run_record_identifier') IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS work_items_completed_facebook_image_extraction
+ON work_items(CAST(json_extract(result_json, '$.extraction_work_identifier') AS TEXT),
+              created_at_utc_ns, id)
+WHERE kind_parts_json='["carl","facebook","work","collect_image"]' AND state='completed'
+  AND json_extract(result_json, '$.extraction_work_identifier') IS NOT NULL;
+"""
+
+_ACTIVITY_NETWORK_INDEXES = """
+CREATE INDEX IF NOT EXISTS network_activities_status
+ON network_activities(id, state, ended_at_utc_ns);
+"""
+
+_REVIEW_CLAIM_RECEIPT_INDEXES = """
+CREATE INDEX IF NOT EXISTS review_mutation_requests_acquired_claim
+ON review_mutation_requests(json_extract(response_json, '$.lease.claim_token'),
+                           json_extract(response_json, '$.lease.owner_identifier'))
+WHERE action = 'acquire_batch';
+"""
+
+_REVIEW_RETRACTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS review_listing_retractions (
+    review_record_id TEXT PRIMARY KEY REFERENCES objects(id),
+    retraction_record_id TEXT NOT NULL UNIQUE REFERENCES objects(id)
+) STRICT;
+"""
+
+_LOGICAL_PUBLIC_WORK_SCHEMA = """
+CREATE VIEW IF NOT EXISTS logical_work_public_state AS
+SELECT work.id,
+       CASE WHEN execution.state='active'
+            THEN CASE WHEN execution.cancel_requested=1 THEN 'cancelling' ELSE 'leased' END
+            ELSE work.state END AS state,
+       CASE WHEN execution.state='active' THEN execution.owner_identifier ELSE work.lease_owner END AS worker_identifier
+FROM work_items AS work LEFT JOIN logical_executions AS execution ON execution.work_item_id=work.id;
 """
 
 _SCHEMA = (
@@ -651,6 +717,7 @@ CREATE TABLE IF NOT EXISTS work_items (
     attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
     result_json TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
     error_json TEXT CHECK (error_json IS NULL OR json_valid(error_json)),
+    logical_cancel_pending INTEGER NOT NULL DEFAULT 0 CHECK(logical_cancel_pending IN (0,1)),
     CHECK (
         (state IN ('leased', 'cancelling') AND lease_token IS NOT NULL AND lease_owner IS NOT NULL
          AND lease_expires_at_utc_ns IS NOT NULL)
@@ -675,7 +742,7 @@ WHERE acquisition_resource_identity_json IS NOT NULL AND state IN ('leased', 'ca
 
 CREATE UNIQUE INDEX IF NOT EXISTS work_items_active_deduplication
 ON work_items(kind_parts_json, deduplication_identity_json)
-WHERE state IN ('pending', 'leased');
+WHERE state IN ('pending', 'leased') AND logical_cancel_pending=0;
 
 CREATE INDEX IF NOT EXISTS work_items_analysis_lookup
 ON work_items(
@@ -964,6 +1031,12 @@ ON records(json_extract(value_json, '$.search_run_record_identifier'), object_id
     + progress_sql.PROGRESS_SCHEMA
     + scheduler_sql.SCHEDULER_SCHEMA
     + _HISTORY_QUERY_INDEXES
+    + _REFRESH_CONTEXT_INDEXES
+    + _ACTIVITY_NETWORK_INDEXES
+    + _REVIEW_CLAIM_RECEIPT_INDEXES
+    + _REVIEW_RETRACTION_SCHEMA
+    + logical_execution_storage.LOGICAL_EXECUTION_SCHEMA
+    + _LOGICAL_PUBLIC_WORK_SCHEMA
 )
 
 _SCHEMA_DEFINITION_SHA256 = hashlib.sha256(_SCHEMA.encode()).hexdigest()
@@ -1182,12 +1255,18 @@ class Database:
         if now_utc_ns < 0 or recent_window_ns <= 0 or not 1 <= maximum_samples <= 8:
             raise ValueError("Scheduler activity bounds are invalid")
         async with self._connections.reader() as connection:
-            return await scheduler_sql.snapshot(
+            snapshot = await scheduler_sql.snapshot(
                 connection,
                 self._scheduler_scope(coordination_scope),
                 now_utc_ns,
                 recent_window_ns,
                 maximum_samples,
+            )
+
+            from carl.io import logical_status
+
+            return await logical_status.project(
+                connection, snapshot, now_utc_ns=now_utc_ns, maximum_samples=maximum_samples
             )
 
     async def work_scheduler_status(
@@ -1196,8 +1275,13 @@ class Database:
         if not work_identifier or now_utc_ns < 0:
             raise ValueError("Scheduler work status bounds are invalid")
         async with self._connections.reader() as connection:
-            return await scheduler_sql.work_status(
+            snapshot = await scheduler_sql.work_status(
                 connection, work_identifier, self._scheduler_scope(coordination_scope), now_utc_ns
+            )
+            from carl.io import logical_status
+
+            return await logical_status.project_work(
+                connection, snapshot, work_identifier=work_identifier, now_utc_ns=now_utc_ns
             )
 
     async def work_with_scheduler_status(
@@ -1823,6 +1907,468 @@ class Database:
         """Read the immutable first owner's scheduling context, without work history."""
         async with self._connections.reader() as connection:
             return await fair_sql.scheduling(connection, work_identifier)
+
+    async def logical_work_candidates(
+        self,
+        *,
+        capabilities: Sequence[WorkCapability],
+        excluded_identifiers: Sequence[str] = (),
+        eligible_identifiers: tuple[str, ...] | None = None,
+        represented_groups: Sequence[tuple[FairLane, SchedulingContext]] = (),
+        rotation_only: bool = False,
+        now_utc_ns: int,
+        limit: int = 128,
+    ) -> tuple[tuple[WorkDefinition, SchedulingContext, LogicalExecutionSnapshot | None], ...]:
+        """Read a bounded intake/recovery page without claiming or extending ownership."""
+        if type(limit) is not int or not 1 <= limit <= 128 or now_utc_ns < 0:
+            raise ValueError("Logical intake bounds are invalid")
+        if len(represented_groups) > 1024:
+            raise ValueError("Logical intake represented group scope is invalid")
+        if len(excluded_identifiers) > 1000 or any(not item for item in excluded_identifiers):
+            raise ValueError("Logical intake exclusion scope is invalid")
+        if not capabilities or eligible_identifiers == ():
+            return ()
+        if eligible_identifiers is not None and (
+            len(eligible_identifiers) > 1000 or any(not item for item in eligible_identifiers)
+        ):
+            raise ValueError("Logical intake eligibility scope is invalid")
+        eligible = None if eligible_identifiers is None else encode_json(list(eligible_identifiers))
+        supported = encode_json(
+            [[encode_json(list(item.kind)), item.payload_schema_version] for item in capabilities]
+        )
+        excluded = encode_json(list(excluded_identifiers))
+
+        from carl.io import logical_intake
+
+        return await self._connections.run_read(
+            logical_intake.read,
+            supported=supported,
+            excluded=excluded,
+            eligible=eligible,
+            now=now_utc_ns,
+            limit=limit,
+            scope=self._scheduler_scope(None),
+            represented_groups=tuple(represented_groups),
+            rotation_only=rotation_only,
+        )
+
+    def _hold_legacy_execution_guard(self, cleanup: ExitStack, token: str, scope: str) -> None:
+        from carl.io.resource_permits import current_resource_manager
+
+        if (
+            not token
+            or len(token) > 128
+            or any(not (part.isalnum() or part in "-_") for part in token)
+        ):
+            raise ValueError("Legacy execution has an unsafe guard token")
+        manager = current_resource_manager()
+        database_path = self.path.resolve()
+        folder = (
+            manager.guard_directory
+            if manager is not None and manager.database is self and manager.scope == scope
+            else database_path.parent
+            / f"{database_path.name}.resource-permits"
+            / hashlib.sha256(scope.encode()).hexdigest()[:24]
+        )
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(
+            folder / f"{token}.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600
+        )
+        _ = cleanup.callback(os.close, descriptor)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(
+                f"Legacy execution guard is still held ({token}); stop its owner and physical children before cutover"
+            ) from None
+
+    async def recover_legacy_resources(
+        self,
+        *,
+        owner_identity: ExecutionOwnerLease,
+        now_utc_ns: int,
+        limit: int = 128,
+    ) -> int:
+        """Fence and reclaim one old permit page, including standalone warm services.
+
+        Call repeatedly until zero before work recovery or new authority starts.
+        Expiry only selects candidates; every physical token guard must be held.
+        """
+        if owner_identity.database_path != self.path.resolve():
+            raise ValueError("Legacy recovery requires this database's physical execution owner")
+        _ = owner_identity.descriptor
+        if type(limit) is not int or not 1 <= limit <= 128 or now_utc_ns < 0:
+            raise ValueError("Legacy resource recovery bounds are invalid")
+        with ExitStack() as cleanup:
+            async with self._connections.writer() as connection:
+                _ = owner_identity.descriptor
+                row = await (
+                    await connection.execute(
+                        "SELECT token FROM resource_permits WHERE state='held' AND expires_at_utc_ns>? LIMIT 1",
+                        (now_utc_ns,),
+                    )
+                ).fetchone()
+                if row is not None:
+                    raise RuntimeError(
+                        f"Unexpired legacy resource ownership remains ({row[0]}); stop its owner and wait for expiry before cutover"
+                    )
+                rows = await (
+                    await connection.execute(
+                        "SELECT token,scope FROM resource_permits WHERE state='held' AND expires_at_utc_ns<=? ORDER BY expires_at_utc_ns,token LIMIT ?",
+                        (now_utc_ns, limit),
+                    )
+                ).fetchall()
+                for row in rows:
+                    self._hold_legacy_execution_guard(cleanup, _text(row[0]), _text(row[1]))
+                tokens = _json([_text(row[0]) for row in rows])
+
+                def reclaim(raw: apsw.Connection) -> int:
+                    _ = raw.execute(
+                        "UPDATE resource_permits SET state='reclaimed' WHERE state='held' AND expires_at_utc_ns<=? AND token IN(SELECT value FROM json_each(?))",
+                        (now_utc_ns, tokens),
+                    )
+                    if raw.changes() != len(rows):
+                        raise RuntimeError(
+                            "Legacy permit ownership changed during physical recovery"
+                        )
+                    return len(rows)
+
+                return await connection.async_run(  # pyright: ignore[reportUnknownMemberType]
+                    reclaim, cast("apsw.Connection", cast(object, connection))
+                )
+
+    async def _import_legacy_execution(
+        self,
+        connection: AsyncConnection,
+        identifier: str,
+        *,
+        owner_identifier: str,
+        owner_epoch: int,
+        now_utc_ns: int,
+    ) -> bool:
+        """Import a physically fenced, started attempt without resetting its paid policy."""
+        row = await (
+            await connection.execute(
+                """SELECT operation.id,binding.attempt,operation.started_at_utc,
+                      stage.id,stage.definition_json,stage.wait_kind
+               FROM stage_attempts AS attempt
+               JOIN work_operations AS binding ON binding.operation_id=attempt.operation_id AND binding.work_item_id=attempt.work_item_id
+               JOIN operations AS operation ON operation.id=attempt.operation_id AND operation.state='started'
+               JOIN work_stages AS stage ON stage.operation_id=operation.id AND stage.work_item_id=attempt.work_item_id AND stage.state IN ('pending','running')
+               WHERE attempt.work_item_id=? AND attempt.state='active'""",
+                (identifier,),
+            )
+        ).fetchone()
+        if row is None:
+            active = await (
+                await connection.execute(
+                    "SELECT 1 FROM stage_attempts attempt JOIN operations operation ON operation.id=attempt.operation_id WHERE attempt.work_item_id=? AND attempt.state='active' AND operation.state='started' LIMIT 1",
+                    (identifier,),
+                )
+            ).fetchone()
+            if active is not None:
+                raise RuntimeError(
+                    "A started legacy staged attempt has no safely importable operation binding and continuation"
+                )
+            return False
+        operation, attempt = _text(row[0]), _integer(row[1])
+        stage = StageDefinition.model_validate_json(_text(row[4]))
+        started_ns = max(0, int(datetime.fromisoformat(_text(row[2])).timestamp() * 1_000_000_000))
+        descriptor: dict[str, JsonValue] = {
+            "stage": stage.model_dump(mode="json"),
+            "wait_kind": None if row[5] is None else _text(row[5]),
+            "progress_wait": None,
+        }
+        build = await (
+            await connection.execute(
+                "SELECT id,baseline,groups_json FROM progress_wait_builds WHERE stage_id=? AND state IN ('source','prepared','building','armed') ORDER BY rowid DESC LIMIT 1",
+                (_text(row[3]),),
+            )
+        ).fetchone()
+        if build is not None:
+            chunks = await (
+                await connection.execute(
+                    "SELECT identifiers_json FROM progress_wait_source_chunks WHERE build_id=? ORDER BY ordinal",
+                    (build[0],),
+                )
+            ).fetchall()
+            members = [
+                member
+                for chunk in chunks
+                for member in cast(list[JsonValue], decode_json(_text(chunk[0])))
+            ]
+            descriptor["progress_wait"] = {
+                "observed_through_revision": _integer(build[1]),
+                "watch": {
+                    "work_identifiers": members,
+                    "consumer_requester_kinds": decode_json(_text(build[2])),
+                },
+            }
+        pending = await (
+            await connection.execute(
+                """SELECT json_array('legacy',operation_id,json(request_identity_json),stage_token),
+                      json_array(operation_id,json(request_identity_json)),maximum_attempts
+               FROM resident_request_charges AS charge WHERE operation_id=? AND stage_id=?
+                 AND ordinal=(SELECT max(latest.ordinal) FROM resident_request_charges latest WHERE latest.operation_id=charge.operation_id AND latest.request_identity_json=charge.request_identity_json)
+               ORDER BY request_identity_json""",
+                (operation, stage.identifier),
+            )
+        ).fetchall()
+        if len(pending) > 1:
+            raise RuntimeError(
+                "A legacy phase has multiple uncertain request budgets and cannot be safely imported"
+            )
+        if pending:
+            descriptor["logical_request"] = {
+                "request": _text(pending[0][0]),
+                "budget": _text(pending[0][1]),
+                "maximum": _integer(pending[0][2]),
+            }
+        resume_json, token = _json(descriptor), str(uuid4())
+
+        def publish(raw: apsw.Connection) -> None:
+            logical_execution_storage._owner(raw, owner_identifier, owner_epoch)  # pyright: ignore[reportPrivateUsage]
+            invalid = raw.execute(
+                "SELECT 1 FROM resident_request_charges WHERE operation_id=? GROUP BY request_identity_json HAVING min(maximum_attempts)!=max(maximum_attempts) OR max(maximum_attempts)>1000 LIMIT 1",
+                (operation,),
+            ).fetchone()
+            if invalid is not None:
+                raise RuntimeError("A legacy request budget has inconsistent recorded policy")
+            _ = raw.execute(
+                "INSERT INTO logical_request_budgets(work_item_id,budget_identifier,maximum_attempts,authorized_count) SELECT ?,json_array(operation_id,json(request_identity_json)),max(maximum_attempts),max(ordinal) FROM resident_request_charges WHERE operation_id=? GROUP BY request_identity_json",
+                (identifier, operation),
+            )
+            _ = raw.execute(
+                "INSERT INTO logical_request_authorizations(work_item_id,request_identifier,budget_identifier,ordinal,authorized_at_ns) SELECT ?,json_array('legacy',operation_id,json(request_identity_json),stage_token),json_array(operation_id,json(request_identity_json)),ordinal,charged_at_utc_ns FROM resident_request_charges WHERE operation_id=?",
+                (identifier, operation),
+            )
+            _ = raw.execute(
+                "INSERT INTO logical_executions(work_item_id,operation_id,attempt,token,owner_identifier,owner_epoch,revision,state,started_ns,resume_json,cancel_requested) VALUES(?,?,?,?,?,?,0,'active',?,?,EXISTS(SELECT 1 FROM work_cancellation_requests WHERE work_item_id=?)) ON CONFLICT(work_item_id) DO UPDATE SET operation_id=excluded.operation_id,attempt=excluded.attempt,token=excluded.token,owner_identifier=excluded.owner_identifier,owner_epoch=excluded.owner_epoch,revision=0,state='active',started_ns=excluded.started_ns,resume_json=excluded.resume_json,cancel_requested=excluded.cancel_requested",
+                (
+                    identifier,
+                    operation,
+                    attempt,
+                    token,
+                    owner_identifier,
+                    owner_epoch,
+                    started_ns,
+                    resume_json,
+                    identifier,
+                ),
+            )
+            _ = raw.execute(
+                "UPDATE work_operations SET lease_token=?,worker_identifier=? WHERE operation_id=? AND work_item_id=? AND attempt=?",
+                (token, owner_identifier, operation, identifier, attempt),
+            )
+            if raw.changes() != 1:
+                raise RuntimeError("Legacy work operation ownership changed during import")
+            _ = raw.execute(
+                "UPDATE resource_permits SET state='reclaimed' WHERE state='held' AND token IN(SELECT token FROM resident_sessions WHERE work_item_id=? UNION SELECT token FROM work_stages WHERE work_item_id=? AND token IS NOT NULL UNION SELECT lease_token FROM work_items WHERE id=? AND lease_token IS NOT NULL)",
+                (identifier, identifier, identifier),
+            )
+            _ = raw.execute(
+                "UPDATE resident_sessions SET state='lost',active_stage_token=NULL WHERE work_item_id=? AND state IN ('opening','ready','closing','quarantined')",
+                (identifier,),
+            )
+            _ = raw.execute(
+                "UPDATE work_items SET state='pending',lease_token=NULL,lease_owner=NULL,lease_expires_at_utc_ns=NULL WHERE id=?",
+                (identifier,),
+            )
+            _ = raw.execute(
+                "UPDATE network_activities SET state='cancelled',admission_token=NULL,permit_expires_at_utc_ns=NULL,ended_at_utc_ns=?,result_json=json_object('kind','logical_execution_import','possibly_dispatched',state='admitted') WHERE operation_id=? AND state IN ('pending','admitted')",
+                (now_utc_ns, operation),
+            )
+
+        await connection.async_run(publish, cast("apsw.Connection", cast(object, connection)))  # pyright: ignore[reportUnknownMemberType]
+        await self._cancel_staged_work(connection, identifier, now_utc_ns)
+        await connection.async_run(
+            logical_execution_storage._project_continuation,
+            cast("apsw.Connection", cast(object, connection)),
+            identifier,
+            resume_json,
+        )  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType]
+        await self._append_work_event(
+            connection,
+            event_identifier=str(uuid4()),
+            work_item_identifier=identifier,
+            event_kind=WorkEventKind.CLAIMED,
+            recorded_at_utc_ns=now_utc_ns,
+            data={
+                "attempt": attempt,
+                "operation_identifier": operation,
+                "worker_identifier": owner_identifier,
+                "owner_epoch": owner_epoch,
+                "ownership_kind": "logical",
+                "reason": {"kind": "legacy_execution_import"},
+            },
+        )
+        return True
+
+    async def recover_legacy_execution(
+        self,
+        *,
+        owner_identity: ExecutionOwnerLease,
+        owner_identifier: str,
+        owner_epoch: int,
+        now_utc_ns: int,
+        limit: int = 128,
+    ) -> tuple[str, ...]:
+        """Recover old ownership only under the physical owner guard, without deleting evidence."""
+        if owner_identity.database_path != self.path.resolve():
+            raise ValueError("Legacy recovery requires this database's physical execution owner")
+        _ = owner_identity.descriptor
+        if type(limit) is not int or not 1 <= limit <= 128 or now_utc_ns < 0:
+            raise ValueError("Legacy recovery bounds are invalid")
+        with ExitStack() as cleanup:
+            async with self._connections.writer() as connection:
+                _ = owner_identity.descriptor
+                await connection.async_run(
+                    logical_execution_storage._owner,
+                    cast("apsw.Connection", cast(object, connection)),
+                    owner_identifier,
+                    owner_epoch,
+                )  # pyright: ignore[reportPrivateUsage,reportUnknownMemberType]
+                for label, sql in (
+                    (
+                        "resident",
+                        "SELECT session.id FROM resident_sessions session JOIN resource_permits permit ON permit.token=session.token WHERE session.state IN ('opening','ready','closing','quarantined') AND permit.state='held' AND permit.expires_at_utc_ns>? LIMIT 1",
+                    ),
+                    (
+                        "resource",
+                        "SELECT token FROM resource_permits WHERE state='held' AND expires_at_utc_ns>? LIMIT 1",
+                    ),
+                    (
+                        "stage",
+                        "SELECT id FROM work_stages WHERE state='running' AND lease_expires_at_utc_ns>? LIMIT 1",
+                    ),
+                    (
+                        "work",
+                        "SELECT id FROM work_items WHERE state IN ('leased','cancelling') AND lease_expires_at_utc_ns>? LIMIT 1",
+                    ),
+                ):
+                    row = await (await connection.execute(sql, (now_utc_ns,))).fetchone()
+                    if row is not None:
+                        raise RuntimeError(
+                            f"Unexpired legacy {label} ownership remains ({row[0]}); stop its owner and wait for expiry before cutover"
+                        )
+                rows = await (
+                    await connection.execute(
+                        """SELECT work.id,work.attempt FROM work_items AS work
+                       WHERE work.state IN ('pending','leased','cancelling')
+                         AND NOT EXISTS(SELECT 1 FROM logical_executions WHERE work_item_id=work.id AND state='active')
+                         AND (work.state IN ('leased','cancelling') OR EXISTS(
+                             SELECT 1 FROM stage_attempts WHERE work_item_id=work.id AND state IN ('pending','active')))
+                       ORDER BY work.created_at_utc_ns,work.id LIMIT ?""",
+                        (limit,),
+                    )
+                ).fetchall()
+                from carl.io.resource_permits import (
+                    current_resource_manager,
+                    resource_coordination_scope,
+                )
+
+                manager = current_resource_manager()
+                fallback_scope = (
+                    manager.scope
+                    if manager is not None and manager.database is self
+                    else resource_coordination_scope()
+                )
+                selected_json = _json([_text(row[0]) for row in rows])
+                guards = await (
+                    await connection.execute(
+                        """SELECT token,scope FROM resource_permits WHERE state='held' AND token IN (
+                           SELECT token FROM resident_sessions WHERE work_item_id IN(SELECT value FROM json_each(?)) AND state IN ('opening','ready','closing','quarantined')
+                           UNION SELECT token FROM work_stages WHERE work_item_id IN(SELECT value FROM json_each(?)) AND token IS NOT NULL)
+                       UNION SELECT token,coordination_scope FROM work_stages WHERE work_item_id IN(SELECT value FROM json_each(?)) AND token IS NOT NULL
+                       UNION SELECT lease_token,coalesce(
+                           (SELECT coordination_scope FROM work_stages WHERE token=work.lease_token),
+                           (SELECT scope FROM resource_permits WHERE token=work.lease_token),?)
+                       FROM work_items work WHERE id IN(SELECT value FROM json_each(?)) AND lease_token IS NOT NULL""",
+                        (
+                            selected_json,
+                            selected_json,
+                            selected_json,
+                            fallback_scope,
+                            selected_json,
+                        ),
+                    )
+                ).fetchall()
+                for guard in guards:
+                    self._hold_legacy_execution_guard(cleanup, _text(guard[0]), _text(guard[1]))
+                for row in rows:
+                    identifier = _text(row[0])
+                    if await self._import_legacy_execution(
+                        connection,
+                        identifier,
+                        owner_identifier=owner_identifier,
+                        owner_epoch=owner_epoch,
+                        now_utc_ns=now_utc_ns,
+                    ):
+                        continue
+                    # Historical checkpoints/results survive. Physical exclusion, not
+                    # a guessed expiry, permits ending these interrupted operations.
+                    _ = await connection.execute(
+                        "UPDATE operations SET state='failed',ended_at_utc=?,duration_ns=NULL,error_json=? WHERE state='started' AND id IN (SELECT operation_id FROM work_operations WHERE work_item_id=?)",
+                        (
+                            _utc_text_from_ns(now_utc_ns),
+                            _json(
+                                {
+                                    "kind": "execution_interrupted",
+                                    "reason": "logical_execution_cutover",
+                                }
+                            ),
+                            identifier,
+                        ),
+                    )
+                    _ = await connection.execute(
+                        "UPDATE resource_permits SET state='reclaimed' WHERE state='held' AND token IN (SELECT token FROM resident_sessions WHERE work_item_id=? UNION SELECT token FROM work_stages WHERE work_item_id=? AND token IS NOT NULL UNION SELECT lease_token FROM work_items WHERE id=? AND lease_token IS NOT NULL)",
+                        (identifier, identifier, identifier),
+                    )
+                    _ = await connection.execute(
+                        "UPDATE resident_sessions SET state='lost',active_stage_token=NULL WHERE work_item_id=? AND state IN ('opening','ready','closing','quarantined')",
+                        (identifier,),
+                    )
+                    await self._cancel_staged_work(connection, identifier, now_utc_ns)
+                    cancellation = await (
+                        await connection.execute(
+                            "SELECT 1 FROM work_cancellation_requests WHERE work_item_id=?",
+                            (identifier,),
+                        )
+                    ).fetchone()
+                    state = "cancelled" if cancellation is not None else "pending"
+                    _ = await connection.execute(
+                        "UPDATE work_items SET state=?,lease_token=NULL,lease_owner=NULL,lease_expires_at_utc_ns=NULL WHERE id=?",
+                        (state, identifier),
+                    )
+                    await self._append_work_event(
+                        connection,
+                        event_identifier=str(uuid4()),
+                        work_item_identifier=identifier,
+                        event_kind=WorkEventKind.CANCELLED
+                        if cancellation is not None
+                        else WorkEventKind.RELEASED,
+                        recorded_at_utc_ns=now_utc_ns,
+                        data={
+                            "attempt": _integer(row[1]),
+                            "reason": {
+                                "kind": "execution_interrupted",
+                                "source": "logical_execution_cutover",
+                            },
+                        },
+                    )
+                identifiers = tuple(_text(row[0]) for row in rows)
+                activities = await (
+                    await connection.execute(
+                        "SELECT activity.id FROM network_activities activity JOIN work_operations owner ON owner.operation_id=activity.operation_id WHERE owner.work_item_id IN(SELECT value FROM json_each(?)) AND activity.state IN ('pending','admitted')",
+                        (_json(list(identifiers)),),
+                    )
+                ).fetchall()
+                _ = await self._reconcile_terminal_network_activities(
+                    connection,
+                    recorded_at_utc_ns=now_utc_ns,
+                    activity_identifiers=tuple(_text(row[0]) for row in activities),
+                )
+                return identifiers
 
     @staticmethod
     async def _backfill_work_scheduling(
@@ -2459,6 +3005,15 @@ class Database:
             return True
 
     async def stage(self, identifier: str) -> StageDefinition:
+        from carl.io.logical_phase import current_logical_phase
+
+        phase = current_logical_phase()
+        if (
+            phase is not None
+            and phase.runner.storage.connections is self._connections
+            and phase.definition.identifier == identifier
+        ):
+            return phase.definition
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
                 "SELECT definition_json FROM work_stages WHERE id = ?", (identifier,)
@@ -2472,6 +3027,16 @@ class Database:
         self, work_item_identifier: str, operation_identifier: str
     ) -> StageDefinition | None:
         """Point-read a continuation after filesystem/SQL publication interruption."""
+        from carl.io.logical_phase import current_logical_phase
+
+        phase = current_logical_phase()
+        if (
+            phase is not None
+            and phase.runner.storage.connections is self._connections
+            and (phase.definition.work_item_identifier, phase.definition.operation_identifier)
+            == (work_item_identifier, operation_identifier)
+        ):
+            return phase.definition
 
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
@@ -3645,6 +4210,19 @@ class Database:
             raise ValueError("Request budget identity exceeds its 4 KiB bound")
         if self._connections._current_writer_task_identifier == anyio.get_current_task().id:
             raise ValueError("Request charges must commit outside an existing writer transaction")
+        from carl.io.logical_phase import current_logical_phase
+
+        logical = current_logical_phase()
+        if logical is not None:
+            if logical.runner.storage.connections is not self._connections:
+                raise LeaseLostError("Request authorization belongs to another database")
+            return await logical.charge(
+                context,
+                request_identity=request_identity,
+                maximum_attempts=maximum_attempts,
+                now_utc_ns=now_utc_ns,
+                dispatch_resource=dispatch_resource,
+            )
         async with self._connections.writer() as connection:
             cursor = await connection.execute(
                 "SELECT lease_json FROM work_stages WHERE id = ? AND state = 'running' AND token = ? AND worker_identifier = ? AND execution = ?",
@@ -4358,19 +4936,23 @@ class Database:
             return await self._resource_lease_from_row(connection, row)
 
     async def validate_resource_permit(self, *, token: str, owner: str, now_utc_ns: int) -> bool:
-        """Check ownership, joining a caller's writer transaction for publication fencing."""
+        """Check live ownership independently of a caller's evidence snapshot."""
 
         if now_utc_ns < 0:
             raise ValueError("Resource validation time must be nonnegative")
-        async with self._connections.reader() as connection:
-            cursor = await connection.execute(
-                """
+
+        def validate(connection: apsw.Connection) -> bool:
+            return bool(
+                connection.execute(
+                    """
                 SELECT 1 FROM resource_permits
                 WHERE token = ? AND owner = ? AND state = 'held' AND expires_at_utc_ns > ?
                 """,
-                (token, owner, now_utc_ns),
+                    (token, owner, now_utc_ns),
+                ).fetchall()
             )
-            return await cursor.fetchone() is not None
+
+        return await self._connections.run_coordination_read(validate)
 
     async def release_resource_permit(self, *, token: str, owner: str) -> bool:
         """Release only this owner, including cleanup after its lease expired."""
@@ -4447,9 +5029,10 @@ class Database:
         reader_count: int = 4,
         writer_cache_kib: int = DEFAULT_WRITER_CACHE_KIB,
         prepare_schema: bool = True,
+        allow_migration: bool = True,
         resource_capacities: dict[str, int] | None = None,
     ) -> AsyncGenerator[Database]:
-        """Open the database, normally migrating and validating before yielding it.
+        """Validate current storage; upgrade only under exclusive execution ownership.
 
         ``writer_cache_kib`` is a connection-local suggested page-cache target,
         not an RSS cap; reader cache budgets are unchanged.
@@ -4457,11 +5040,14 @@ class Database:
         ``prepare_schema=False`` is reserved for service boundaries that must complete
         their transport handshake before a potentially long migration.  Such callers
         must finish :meth:`migrate` and :meth:`validate_schema` before issuing queries.
+        ``allow_migration=False`` makes ordinary clients reject an old schema promptly;
+        worker and explicit initialization commands own upgrades.
         """
 
         if initialize and not prepare_schema:
             raise ValueError("Database initialization requires schema preparation")
         path_exists = path.is_file()
+        empty_path = path_exists and path.stat().st_size == 0
         if path_exists:
             await cls._preflight_path(path, allow_empty=initialize)
         elif not initialize:
@@ -4475,12 +5061,23 @@ class Database:
         ) as connections:
             database = cls(path=path, connections=connections)
             if prepare_schema:
-                if path_exists:
-                    await database.migrate()
-                if initialize:
-                    await database.initialize()
+                from carl.io.execution_owner import ExecutionOwnerLease
+
+                if initialize and (not path_exists or empty_path):
+                    with closing(ExecutionOwnerLease.acquire(path)):
+                        await database.initialize()
                 else:
-                    await database.validate_schema()
+                    try:
+                        await database.validate_schema()
+                    except RuntimeError:
+                        if not allow_migration:
+                            raise RuntimeError(
+                                "Carl storage needs an upgrade. Start a Carl worker or run "
+                                "carl init to upgrade the database, then retry this request."
+                            ) from None
+                        with closing(ExecutionOwnerLease.acquire(path)):
+                            await database.migrate()
+                            await database.validate_schema()
             from carl.io.resource_permits import resource_manager_context
 
             async with resource_manager_context(database, capacities=resource_capacities):
@@ -4500,6 +5097,54 @@ class Database:
             "schema_identity_json": encode_json(_V20_DATABASE_SCHEMA.model_dump(mode="json")),
             "schema_version": "20",
             "schema_definition_sha256": _V20_SCHEMA_DEFINITION_SHA256,
+        }
+
+    @staticmethod
+    def _v24_metadata() -> dict[str, str]:
+        return {
+            "schema_identity_json": encode_json(_V24_DATABASE_SCHEMA.model_dump(mode="json")),
+            "schema_version": "24",
+            "schema_definition_sha256": _V24_SCHEMA_DEFINITION_SHA256,
+        }
+
+    @staticmethod
+    def _v25_metadata() -> dict[str, str]:
+        return {
+            "schema_identity_json": encode_json(_V25_DATABASE_SCHEMA.model_dump(mode="json")),
+            "schema_version": "25",
+            "schema_definition_sha256": _V25_SCHEMA_DEFINITION_SHA256,
+        }
+
+    @staticmethod
+    def _v26_metadata() -> dict[str, str]:
+        return {
+            "schema_identity_json": encode_json(_V26_DATABASE_SCHEMA.model_dump(mode="json")),
+            "schema_version": "26",
+            "schema_definition_sha256": _V26_SCHEMA_DEFINITION_SHA256,
+        }
+
+    @staticmethod
+    def _v27_metadata() -> dict[str, str]:
+        return {
+            "schema_identity_json": encode_json(_V27_DATABASE_SCHEMA.model_dump(mode="json")),
+            "schema_version": "27",
+            "schema_definition_sha256": _V27_SCHEMA_DEFINITION_SHA256,
+        }
+
+    @staticmethod
+    def _v29_metadata() -> dict[str, str]:
+        return {
+            "schema_identity_json": encode_json(_V29_DATABASE_SCHEMA.model_dump(mode="json")),
+            "schema_version": "29",
+            "schema_definition_sha256": _V29_SCHEMA_DEFINITION_SHA256,
+        }
+
+    @staticmethod
+    def _v28_metadata() -> dict[str, str]:
+        return {
+            "schema_identity_json": encode_json(_V28_DATABASE_SCHEMA.model_dump(mode="json")),
+            "schema_version": "28",
+            "schema_definition_sha256": _V28_SCHEMA_DEFINITION_SHA256,
         }
 
     @staticmethod
@@ -4715,6 +5360,12 @@ class Database:
                 raise RuntimeError("Database has no Carl schema identity")
             if (
                 not await cls._metadata_matches(connection, cls._expected_metadata())
+                and not await cls._metadata_matches(connection, cls._v29_metadata())
+                and not await cls._metadata_matches(connection, cls._v28_metadata())
+                and not await cls._metadata_matches(connection, cls._v27_metadata())
+                and not await cls._metadata_matches(connection, cls._v26_metadata())
+                and not await cls._metadata_matches(connection, cls._v25_metadata())
+                and not await cls._metadata_matches(connection, cls._v24_metadata())
                 and not await cls._metadata_matches(connection, cls._v23_metadata())
                 and not await cls._metadata_matches(connection, cls._v22_metadata())
                 and not await cls._metadata_matches(connection, cls._v21_metadata())
@@ -4755,7 +5406,7 @@ class Database:
         cursor = await connection.execute(
             "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'schema_metadata'"
         )
-        return await cursor.fetchone() is not None
+        return bool(await cursor.fetchall())
 
     async def _validate_schema(self, connection: AsyncConnection) -> None:
         if not await self._schema_metadata_exists(connection):
@@ -4765,7 +5416,10 @@ class Database:
                 "SELECT value FROM schema_metadata WHERE key = ?",
                 (key,),
             )
-            row = await cursor.fetchone()
+            # Exhaust the bounded key lookup before raising. A retained failure
+            # traceback must not keep a pooled reader on the pre-upgrade schema.
+            rows = await cursor.fetchall()
+            row = rows[0] if rows else None
             if row is None or row[0] != expected:
                 raise RuntimeError(f"Unsupported database schema metadata: {key}")
 
@@ -5242,6 +5896,38 @@ class Database:
                     )
             if await self._metadata_matches(connection, self._v23_metadata()):
                 await fair_sql.migrate_logical_ready_age(connection)
+                for key, value in self._v24_metadata().items():
+                    await connection.execute(
+                        "UPDATE schema_metadata SET value=? WHERE key=?", (value, key)
+                    )
+            if await self._metadata_matches(
+                connection, self._v24_metadata()
+            ) or await self._metadata_matches(connection, self._v25_metadata()):
+                await self._apply_schema(connection)
+                for key, value in self._expected_metadata().items():
+                    await connection.execute(
+                        "UPDATE schema_metadata SET value=? WHERE key=?", (value, key)
+                    )
+            if await self._metadata_matches(connection, self._v26_metadata()):
+                await connection.execute(_REFRESH_CONTEXT_INDEXES)
+                for key, value in self._v27_metadata().items():
+                    await connection.execute(
+                        "UPDATE schema_metadata SET value=? WHERE key=?", (value, key)
+                    )
+            if await self._metadata_matches(connection, self._v27_metadata()):
+                await connection.execute(_ACTIVITY_NETWORK_INDEXES)
+                for key, value in self._v28_metadata().items():
+                    await connection.execute(
+                        "UPDATE schema_metadata SET value=? WHERE key=?", (value, key)
+                    )
+            if await self._metadata_matches(connection, self._v28_metadata()):
+                await connection.execute(_REVIEW_CLAIM_RECEIPT_INDEXES)
+                for key, value in self._v29_metadata().items():
+                    await connection.execute(
+                        "UPDATE schema_metadata SET value=? WHERE key=?", (value, key)
+                    )
+            if await self._metadata_matches(connection, self._v29_metadata()):
+                await connection.execute(_REVIEW_RETRACTION_SCHEMA)
                 for key, value in self._expected_metadata().items():
                     await connection.execute(
                         "UPDATE schema_metadata SET value=? WHERE key=?", (value, key)
@@ -5290,6 +5976,40 @@ class Database:
                 "CHECK (acquisition_resource_identity_json IS NULL OR "
                 "json_valid(acquisition_resource_identity_json))"
             )
+        if columns and "logical_cancel_pending" not in columns:
+            await connection.execute(
+                "ALTER TABLE work_items ADD COLUMN logical_cancel_pending INTEGER NOT NULL DEFAULT 0 CHECK(logical_cancel_pending IN (0,1))"
+            )
+        if columns:
+            logical_exists = await (
+                await connection.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='logical_executions'"
+                )
+            ).fetchone()
+            if logical_exists is not None:
+                logical_columns = {
+                    _text(row[1])
+                    for row in await (
+                        await connection.execute("PRAGMA table_info(logical_executions)")
+                    ).fetchall()
+                }
+                if "acquisition_key_json" not in logical_columns:
+                    await connection.execute(
+                        "ALTER TABLE logical_executions ADD COLUMN acquisition_key_json TEXT CHECK(acquisition_key_json IS NULL OR json_valid(acquisition_key_json))"
+                    )
+                    await connection.execute(
+                        "UPDATE logical_executions SET acquisition_key_json=(SELECT CASE WHEN work.acquisition_resource_identity_json IS NULL THEN NULL ELSE json_array(work.kind_parts_json,work.acquisition_resource_identity_json) END FROM work_items work WHERE work.id=logical_executions.work_item_id) WHERE state='active'"
+                    )
+                await connection.execute(
+                    "UPDATE work_items SET logical_cancel_pending=1 WHERE logical_cancel_pending=0 AND id IN (SELECT work_item_id FROM logical_executions WHERE state='active' AND cancel_requested=1)"
+                )
+            old_index = await (
+                await connection.execute(
+                    "SELECT sql FROM sqlite_schema WHERE type='index' AND name='work_items_active_deduplication'"
+                )
+            ).fetchone()
+            if old_index is not None and "logical_cancel_pending" not in _text(old_index[0]):
+                await connection.execute("DROP INDEX work_items_active_deduplication")
         request_columns = {
             _text(row[1])
             for row in await (
@@ -5432,35 +6152,7 @@ class Database:
     def _saved_image_lookup_rows(
         identifier: str, kind: tuple[str, ...], value: JsonValue
     ) -> tuple[tuple[str, str, str, str], ...]:
-        if (
-            kind not in {("carl", "facebook", "image_result"), ("carl", "ebay", "image_result")}
-            or not isinstance(value, dict)
-            or value.get("state") != "saved"
-        ):
-            return ()
-        marketplace = kind[1]
-        url = value.get("original_url" if marketplace == "facebook" else "url")
-        photo_id = value.get("source_photo_id") if marketplace == "facebook" else None
-        rows: list[tuple[str, str, str, str]] = []
-        if isinstance(photo_id, str):
-            rows.append((marketplace, "photo_id", photo_id, identifier))
-        if isinstance(url, str):
-            rows.append((marketplace, "url", url, identifier))
-            identity = (
-                facebook_image_identity(url, photo_id if isinstance(photo_id, str) else None)
-                if marketplace == "facebook"
-                else ebay_image_identity(url)
-            )
-            if identity[2] == "rendition":
-                rows.append(
-                    (
-                        marketplace,
-                        "path",
-                        identity[4 if marketplace == "facebook" else 3],
-                        identifier,
-                    )
-                )
-        return tuple(rows)
+        return checkpoint_publication.saved_image_lookup_rows(identifier, kind, value)
 
     @staticmethod
     async def _publish_saved_image_lookup(
@@ -6385,155 +7077,47 @@ class Database:
         holdoff_decisions: Sequence[HoldoffDecision] = (),
     ) -> EnqueueResult:
         """Create or share work and retain the individual requester edge."""
-
-        kind_json = _json(list(definition.kind))
-        deduplication_json = _json(list(definition.deduplication_identity))
-        async with self._connections.writer() as connection:
-            if requester.kind in (
-                ("carl", "mcp", "request_workspace_refresh"),
-                ("carl", "mcp", "create_workspace_search_revision"),
-            ) and isinstance(requester.context, dict):
-                track = requester.context.get("track_identifier")
-                version = requester.context.get("search_specification_version")
-                if (
-                    isinstance(track, str)
-                    and isinstance(version, int)
-                    and not isinstance(version, bool)
-                ):
-                    await self._require_workspace_track_version(
-                        connection, requester.identifier, track, version
-                    )
-            eligible_at = max(definition.not_before_utc_ns, enqueued_at_utc_ns)
-            own_eligible_at = eligible_at
-            shared_cooldown_until = 0
-            if definition.kind == COLLECT_EBAY_SEARCH_WORK_KIND:
-                stack = _ebay_search_stack_identifier(definition.payload)
-                cooldowns = await self._ebay_search_stack_cooldowns(connection, enqueued_at_utc_ns)
-                shared_cooldown_until = cooldowns.get(stack, 0) if stack is not None else 0
-                eligible_at = max(eligible_at, shared_cooldown_until)
-            cursor = await connection.execute(
-                """
-                SELECT id, eligible_at_utc_ns
-                FROM work_items
-                WHERE kind_parts_json = ? AND deduplication_identity_json = ?
-                  AND state IN ('pending', 'leased')
-                """,
-                (kind_json, deduplication_json),
-            )
-            row = await cursor.fetchone()
-            created = row is None
-            if created:
-                work_item_identifier = definition.identifier
-                await connection.execute(
-                    """
-                    INSERT INTO work_items(
-                        id, kind_parts_json, payload_schema_version, payload_json,
-                        acquisition_resource_identity_json, deduplication_identity_json, state, priority,
-                        eligible_at_utc_ns, created_at_utc_ns
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-                    """,
-                    (
-                        work_item_identifier,
-                        kind_json,
-                        definition.payload_schema_version,
-                        _json(definition.payload),
-                        acquisition_resource_identity_json(definition.kind, definition.payload),
-                        deduplication_json,
-                        definition.priority,
-                        eligible_at,
-                        enqueued_at_utc_ns,
-                    ),
-                )
-                for scope in definition.scopes:
-                    await connection.execute(
-                        "INSERT INTO work_scopes VALUES (?, ?, ?)",
-                        (
-                            work_item_identifier,
-                            scope.kind.value,
-                            _json(list(scope.identity)),
-                        ),
-                    )
-
-                constraints = await self._constraints_for_work(connection, work_item_identifier)
-                holdoffs = {
-                    constraint.identifier: constraint
-                    for constraint in constraints
-                    if isinstance(constraint, UniformHoldoffConstraint)
-                }
-                decisions = {
-                    decision.constraint_identifier: decision for decision in holdoff_decisions
-                }
-                if len(decisions) != len(holdoff_decisions):
-                    raise ValueError("Holdoff constraints may be sampled only once")
-                if decisions.keys() != holdoffs.keys():
-                    raise ValueError(
-                        "Holdoff decisions must exactly match applicable holdoff constraints"
-                    )
-                for identity, constraint in holdoffs.items():
-                    sampled_delay = decisions[identity].sampled_delay_ns
-                    if not constraint.minimum_ns <= sampled_delay <= constraint.maximum_ns:
-                        raise ValueError("Sampled holdoff is outside the registered range")
-                    eligible_at = max(eligible_at, enqueued_at_utc_ns + sampled_delay)
-                    own_eligible_at = max(own_eligible_at, enqueued_at_utc_ns + sampled_delay)
-                await connection.execute(
-                    "UPDATE work_items SET eligible_at_utc_ns = ? WHERE id = ?",
-                    (eligible_at, work_item_identifier),
-                )
-                event_kind = WorkEventKind.ENQUEUED
-                event_data: JsonValue = {
-                    "request_identifier": requester.request_identifier,
-                    "holdoff_decisions": [
-                        decision.model_dump(mode="json") for decision in holdoff_decisions
-                    ],
-                    "effective_eligible_at_utc_ns": eligible_at,
-                    "own_eligible_at_utc_ns": own_eligible_at,
-                    "shared_cooldown_until_utc_ns": shared_cooldown_until,
-                }
-            else:
-                work_item_identifier = _text(row[0])
-                eligible_at = row[1]
-                if holdoff_decisions:
-                    raise ValueError("Holdoff is not resampled when work is deduplicated")
-                event_kind = WorkEventKind.REQUESTER_ATTACHED
-                event_data = {"request_identifier": requester.request_identifier}
-
-            await connection.execute(
-                """
-                INSERT INTO work_requests(
-                    id, work_item_id, requester_kind_parts_json,
-                    requester_identifier, requested_at_utc_ns, context_json,
-                    scheduling_json,parent_work_identifier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    requester.request_identifier,
-                    work_item_identifier,
-                    _json(list(requester.kind)),
-                    requester.identifier,
-                    enqueued_at_utc_ns,
-                    _json(requester.context),
-                    None
-                    if requester.scheduling is None
-                    else requester.scheduling.model_dump_json(),
-                    requester.parent_work_identifier,
-                ),
-            )
-            await self._publish_work_request_dependencies(connection, requester.request_identifier)
-            await fair_sql.assign_owner(connection, work_item_identifier, requester)
-            await self._require_requester_not_cancelled(connection, requester.request_identifier)
-            await self._append_work_event(
-                connection,
-                event_identifier=event_identifier,
-                work_item_identifier=work_item_identifier,
-                event_kind=event_kind,
-                recorded_at_utc_ns=enqueued_at_utc_ns,
-                data=event_data,
-            )
-        return EnqueueResult(
-            work_item_identifier=work_item_identifier,
-            created=created,
-            eligible_at_utc_ns=eligible_at,
+        prepared = work_intake_native.prepare_enqueue(definition, holdoff_decisions)
+        request = work_intake_native.prepare_request(
+            requester, event_identifier, enqueued_at_utc_ns
         )
+        async with self._connections.writer() as connection:
+            return await connection.async_run(
+                work_intake_native.enqueue,
+                cast("apsw.Connection", cast(object, connection)),
+                prepared,
+                request,
+            )
+
+    async def enqueue_work_with_requests(
+        self,
+        definition: WorkDefinition,
+        requester: WorkRequester,
+        *,
+        event_identifier: str,
+        enqueued_at_utc_ns: int,
+        additional_requests: Sequence[tuple[WorkRequester, str]] = (),
+        holdoff_decisions: Sequence[HoldoffDecision] = (),
+    ) -> EnqueueResult:
+        """Atomically create/share work and retain at most 32 requester edges (1 MiB)."""
+        if len(additional_requests) >= work_intake_native.MAXIMUM_REQUESTS:
+            raise ValueError("An intake command supports at most 32 requester edges")
+        prepared = work_intake_native.prepare_enqueue(definition, holdoff_decisions)
+        requests = (
+            work_intake_native.prepare_request(requester, event_identifier, enqueued_at_utc_ns),
+            *(
+                work_intake_native.prepare_request(edge, event, enqueued_at_utc_ns)
+                for edge, event in additional_requests
+            ),
+        )
+        work_intake_native.validate_batch(prepared, requests)
+        async with self._connections.writer() as connection:
+            return await connection.async_run(
+                work_intake_native.enqueue_with_requests,
+                cast("apsw.Connection", cast(object, connection)),
+                prepared,
+                requests,
+            )
 
     async def enqueue_work_unless_facebook_item_page_is_usable(
         self,
@@ -6570,45 +7154,15 @@ class Database:
         requested_at_utc_ns: int,
     ) -> None:
         """Retain another requester edge to existing work, including terminal work."""
-
+        request = work_intake_native.prepare_request(
+            requester, event_identifier, requested_at_utc_ns
+        )
         async with self._connections.writer() as connection:
-            cursor = await connection.execute(
-                "SELECT 1 FROM work_items WHERE id = ?",
-                (work_item_identifier,),
-            )
-            if await cursor.fetchone() is None:
-                raise KeyError(work_item_identifier)
-            await connection.execute(
-                """
-                INSERT INTO work_requests(
-                    id, work_item_id, requester_kind_parts_json,
-                    requester_identifier, requested_at_utc_ns, context_json,
-                    scheduling_json,parent_work_identifier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    requester.request_identifier,
-                    work_item_identifier,
-                    _json(list(requester.kind)),
-                    requester.identifier,
-                    requested_at_utc_ns,
-                    _json(requester.context),
-                    None
-                    if requester.scheduling is None
-                    else requester.scheduling.model_dump_json(),
-                    requester.parent_work_identifier,
-                ),
-            )
-            await self._publish_work_request_dependencies(connection, requester.request_identifier)
-            await fair_sql.assign_owner(connection, work_item_identifier, requester)
-            await self._require_requester_not_cancelled(connection, requester.request_identifier)
-            await self._append_work_event(
-                connection,
-                event_identifier=event_identifier,
-                work_item_identifier=work_item_identifier,
-                event_kind=WorkEventKind.REQUESTER_ATTACHED,
-                recorded_at_utc_ns=requested_at_utc_ns,
-                data={"request_identifier": requester.request_identifier},
+            await connection.async_run(
+                work_intake_native.attach,
+                cast("apsw.Connection", cast(object, connection)),
+                work_item_identifier,
+                request,
             )
 
     async def _append_work_event(
@@ -6643,66 +7197,22 @@ class Database:
     async def _require_requester_not_cancelled(
         connection: AsyncConnection, request_identifier: str
     ) -> None:
-        cursor = await connection.execute(
-            """
-            WITH request AS (SELECT * FROM work_requests WHERE id=?), immediate(id) AS (
-                SELECT work.id FROM request JOIN work_items AS work ON work.id=request.requester_identifier
-                UNION
-                SELECT owner.work_item_id FROM request
-                JOIN objects AS object ON object.id=request.requester_identifier
-                JOIN work_operations AS owner ON owner.operation_id=object.created_by_operation_id
-                UNION
-                SELECT owner.work_item_id FROM request,json_tree(request.context_json) AS context
-                JOIN work_operations AS owner ON owner.operation_id=context.value
-                WHERE context.key IN ('operation_identifier','source_operation_identifier')
-            ), parents(id) AS (
-                SELECT id FROM immediate
-                UNION
-                SELECT context.value FROM request,json_tree(request.context_json) AS context
-                WHERE context.type='text' AND NOT EXISTS (SELECT 1 FROM immediate)
-            ) SELECT parent.id FROM parents JOIN work_items AS parent ON parent.id=parents.id
-            WHERE parent.state IN ('cancelled','cancelling') LIMIT 1
-            """,
-            (request_identifier,),
+        await connection.async_run(
+            work_intake_native.require_requester_not_cancelled,
+            cast("apsw.Connection", cast(object, connection)),
+            request_identifier,
         )
-        row = await cursor.fetchone()
-        if row is not None:
-            raise WorkCancellationRequestedError(_text(row[0]))
 
     @staticmethod
     async def _publish_work_request_dependencies(
-        connection: AsyncConnection,
-        request_identifier: str | None = None,
+        connection: AsyncConnection, request_identifier: str | None = None
     ) -> None:
-        predicate = "" if request_identifier is None else "WHERE id=?"
-        await connection.execute(
-            f"""
-            WITH requested AS (
-                SELECT * FROM work_requests {predicate}
-            ), edges(parent, child) AS (
-                SELECT requester_identifier, work_item_id FROM requested
-                UNION
-                SELECT owner.work_item_id, request.work_item_id
-                FROM requested AS request JOIN objects AS object ON object.id=request.requester_identifier
-                JOIN work_operations AS owner ON owner.operation_id=object.created_by_operation_id
-                UNION
-                SELECT context.value, request.work_item_id
-                FROM requested AS request, json_tree(request.context_json) AS context
-                WHERE context.type='text'
-                UNION
-                SELECT owner.work_item_id, request.work_item_id
-                FROM requested AS request, json_tree(request.context_json) AS context
-                JOIN work_operations AS owner ON owner.operation_id=context.value
-                WHERE context.type='text'
-            )
-            INSERT OR IGNORE INTO work_dependencies
-            SELECT parent,child FROM edges JOIN work_items ON work_items.id=edges.parent
-            WHERE parent!=child
-            """,
-            () if request_identifier is None else (request_identifier,),
+        await connection.async_run(
+            work_intake_native.publish_dependencies,
+            cast("apsw.Connection", cast(object, connection)),
+            request_identifier,
+            time_ns(),
         )
-        if request_identifier is not None:
-            await progress_sql.publish_consumer_edge(connection, request_identifier, time_ns())
 
     @staticmethod
     async def _work_descendants(
@@ -6769,7 +7279,13 @@ class Database:
             if state in ("completed", "terminal_failure", "cancelled"):
                 terminal.append(identifier)
                 continue
-            if state == "cancelling":
+            logical = await (
+                await connection.execute(
+                    "SELECT cancel_requested FROM logical_executions WHERE work_item_id=? AND state='active'",
+                    (identifier,),
+                )
+            ).fetchone()
+            if state == "cancelling" or (logical is not None and logical[0] == 1):
                 cancelling.append(identifier)
                 continue
             data: JsonValue = {"reason": reason, "caller": caller}
@@ -6785,6 +7301,14 @@ class Database:
                 recorded_at_utc_ns=requested_at_utc_ns,
                 data=data,
             )
+            if logical is not None:
+                await connection.execute(
+                    "UPDATE logical_executions SET cancel_requested=1 WHERE work_item_id=? AND state='active'",
+                    (identifier,),
+                )
+                await progress_sql.mark(connection, identifier)
+                cancelling.append(identifier)
+                continue
             cursor = await connection.execute(
                 """
                 SELECT attempt.operation_id FROM stage_attempts AS attempt
@@ -7590,7 +8114,7 @@ class Database:
     async def work_state(self, work_item_identifier: str) -> WorkState:
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
-                "SELECT state FROM work_items WHERE id = ?",
+                "SELECT state FROM logical_work_public_state WHERE id = ?",
                 (work_item_identifier,),
             )
             row = await cursor.fetchone()
@@ -7649,15 +8173,18 @@ class Database:
             scopes=scopes,
         )
 
-    async def work(self, work_item_identifier: str) -> dict[str, JsonValue]:
+    async def work(
+        self, work_item_identifier: str, *, include_history: bool = True
+    ) -> dict[str, JsonValue]:
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
                 """
                 SELECT kind_parts_json, payload_schema_version, payload_json,
-                       state, attempt, result_json, error_json,
-                       created_at_utc_ns, eligible_at_utc_ns, lease_owner,
+                       public.state, attempt, result_json, error_json,
+                       created_at_utc_ns, eligible_at_utc_ns, public.worker_identifier,
                        lease_expires_at_utc_ns
                 FROM work_items
+                JOIN logical_work_public_state AS public USING(id)
                 WHERE id = ?
                 """,
                 (work_item_identifier,),
@@ -7665,6 +8192,25 @@ class Database:
             row = await cursor.fetchone()
             if row is None:
                 raise KeyError(work_item_identifier)
+            if not include_history:
+                from carl.io.logical_phase import logical_work_result
+
+                return {
+                    "identifier": work_item_identifier,
+                    "kind": decode_json(_text(row[0])),
+                    "payload_schema_version": _integer(row[1]),
+                    "payload": decode_json(_text(row[2])),
+                    "state": _text(row[3]),
+                    "attempt": _integer(row[4]),
+                    "result": logical_work_result(
+                        self._connections,
+                        work_item_identifier,
+                        None if row[5] is None else _text(row[5]),
+                    ),
+                    "error": None if row[6] is None else decode_json(_text(row[6])),
+                    "created_at_utc_ns": _integer(row[7]),
+                    "eligible_at_utc_ns": _integer(row[8]),
+                }
             operation_cursor = await connection.execute(
                 """
                 SELECT operation_id, attempt
@@ -7699,6 +8245,8 @@ class Database:
                 (work_item_identifier,),
             )
             cancellation = await cursor.fetchone()
+        from carl.io.logical_phase import logical_work_result
+
         return {
             "identifier": work_item_identifier,
             "kind": decode_json(_text(row[0])),
@@ -7713,7 +8261,9 @@ class Database:
                 "caller": _text(cancellation[2]),
             },
             "attempt": _integer(row[4]),
-            "result": None if row[5] is None else decode_json(_text(row[5])),
+            "result": logical_work_result(
+                self._connections, work_item_identifier, None if row[5] is None else _text(row[5])
+            ),
             "error": None if row[6] is None else decode_json(_text(row[6])),
             "created_at_utc_ns": _integer(row[7]),
             "eligible_at_utc_ns": _integer(row[8]),
@@ -7739,42 +8289,41 @@ class Database:
     ) -> dict[str, tuple[WorkState, ...]]:
         """Summarize child work linked to one search-refresh coordinator."""
 
+        from carl.io.refresh_status import REFRESH_CHILD_WORK_IDENTIFIERS, refresh_child_bindings
+
         async with self._connections.reader() as connection:
 
             async def children(
                 requester_kind: tuple[str, ...],
             ) -> tuple[tuple[WorkState, WorkState | None], ...]:
                 cursor = await connection.execute(
-                    """
-                    SELECT DISTINCT work.id, work.state, extraction.state
-                    FROM work_requests AS request
-                    JOIN work_items AS work ON work.id = request.work_item_id
+                    f"""
+                    WITH selected AS ({REFRESH_CHILD_WORK_IDENTIFIERS})
+                    SELECT work.id,
+                           CASE WHEN execution.state='active'
+                                THEN CASE WHEN execution.cancel_requested=1
+                                          THEN 'cancelling' ELSE 'leased' END
+                                ELSE work.state END,
+                           CASE WHEN extraction_execution.state='active'
+                                THEN CASE WHEN extraction_execution.cancel_requested=1
+                                          THEN 'cancelling' ELSE 'leased' END
+                                ELSE extraction.state END
+                    FROM selected
+                    JOIN work_items AS work ON work.id = selected.id
+                    LEFT JOIN logical_executions AS execution ON execution.work_item_id=work.id
                     LEFT JOIN work_items AS extraction
                       ON extraction.id = json_extract(
                           work.result_json,
                           '$.extraction_work_identifier'
                       )
-                    WHERE request.requester_kind_parts_json = ?
-                      AND (
-                          json_extract(
-                              request.context_json,
-                              '$.search_refresh_work_identifier'
-                          ) = ?
-                          OR (
-                              ? IS NOT NULL
-                              AND json_extract(
-                                  request.context_json,
-                                  '$.refreshed_search_run_record_identifier'
-                              ) = ?
-                          )
-                      )
+                    LEFT JOIN logical_executions AS extraction_execution
+                      ON extraction_execution.work_item_id=extraction.id
                     ORDER BY work.id
                     """,
-                    (
-                        _json(list(requester_kind)),
+                    refresh_child_bindings(
                         refresh_work_identifier,
                         refreshed_search_run_record_identifier,
-                        refreshed_search_run_record_identifier,
+                        (requester_kind,),
                     ),
                 )
                 rows = await cursor.fetchall()
@@ -7817,11 +8366,31 @@ class Database:
         async with self._connections.reader() as connection:
             work_count_cursor = await connection.execute(
                 """
-                SELECT kind_parts_json, state, count(*)
-                FROM work_items
-                WHERE kind_parts_json IN (SELECT kind_parts_json FROM work_items GROUP BY kind_parts_json ORDER BY kind_parts_json LIMIT 33)
-                GROUP BY kind_parts_json, state
-                ORDER BY kind_parts_json, state
+                WITH kinds AS (
+                    SELECT kind_parts_json
+                    FROM work_items INDEXED BY work_items_analysis_lookup
+                    GROUP BY kind_parts_json ORDER BY kind_parts_json LIMIT 33
+                ), raw_counts AS (
+                    SELECT kind_parts_json,state,count(*) AS n
+                    FROM work_items INDEXED BY work_items_analysis_lookup
+                    WHERE kind_parts_json IN (SELECT kind_parts_json FROM kinds)
+                    GROUP BY kind_parts_json,state
+                ), active AS MATERIALIZED (
+                    SELECT work.kind_parts_json,work.state,
+                        CASE WHEN execution.cancel_requested=1
+                             THEN 'cancelling' ELSE 'leased' END AS public_state
+                    FROM logical_executions AS execution INDEXED BY logical_executions_active
+                    CROSS JOIN work_items AS work ON work.id=execution.work_item_id
+                    WHERE execution.state='active'
+                      AND work.kind_parts_json IN (SELECT kind_parts_json FROM kinds)
+                )
+                SELECT kind_parts_json,state,sum(n) FROM (
+                    SELECT kind_parts_json,state,n FROM raw_counts
+                    UNION ALL SELECT kind_parts_json,state,-1 FROM active
+                    UNION ALL SELECT kind_parts_json,public_state,1 FROM active
+                )
+                GROUP BY kind_parts_json,state HAVING sum(n)>0
+                ORDER BY kind_parts_json,state
                 """
             )
             work_count_rows = await work_count_cursor.fetchall()
@@ -7844,12 +8413,26 @@ class Database:
             recent_work_rows = await recent_work_cursor.fetchall()
             active_work_cursor = await connection.execute(
                 f"""
-                SELECT substr(id,1,161), kind_parts_json, state, attempt, created_at_utc_ns,
-                       eligible_at_utc_ns, lease_expires_at_utc_ns, lease_owner,
+                WITH candidates AS (
+                    SELECT id FROM work_items INDEXED BY work_items_dispatch
+                    WHERE state IN ('pending', 'leased', 'cancelling')
+                    UNION
+                    SELECT work_item_id FROM logical_executions
+                      INDEXED BY logical_executions_active WHERE state='active'
+                )
+                SELECT substr(work.id,1,161), kind_parts_json,
+                       CASE WHEN execution.state='active'
+                            THEN CASE WHEN execution.cancel_requested=1
+                                      THEN 'cancelling' ELSE 'leased' END
+                            ELSE work.state END AS public_state,
+                       work.attempt, created_at_utc_ns, eligible_at_utc_ns, lease_expires_at_utc_ns,
+                       CASE WHEN execution.state='active' THEN execution.owner_identifier
+                            ELSE work.lease_owner END,
                        {scheduler_sql.payload_projection("payload_json")}, {scheduler_sql.result_projection("result_json")}, {scheduler_sql.error_projection("error_json")}
-                FROM work_items
-                WHERE state IN ('pending', 'leased', 'cancelling')
-                ORDER BY state = 'leased' DESC, priority DESC, created_at_utc_ns, id
+                FROM candidates
+                CROSS JOIN work_items AS work ON work.id=candidates.id
+                LEFT JOIN logical_executions AS execution ON execution.work_item_id=work.id
+                ORDER BY public_state = 'leased' DESC, priority DESC, created_at_utc_ns, work.id
                 LIMIT ?
                 """,
                 (maximum_rows,),
@@ -7883,7 +8466,7 @@ class Database:
             recent_network_cursor = await connection.execute(
                 """
                 SELECT state, count(*)
-                FROM network_activities
+                FROM network_activities NOT INDEXED
                 WHERE ended_at_utc_ns >= ?
                 GROUP BY state
                 ORDER BY state
@@ -7896,11 +8479,11 @@ class Database:
                 SELECT scope.scope_identity_json, activity.state,
                        count(*),
                        sum(CASE WHEN activity.ended_at_utc_ns >= ? THEN 1 ELSE 0 END)
-                FROM network_activities AS activity
-                JOIN network_activity_scopes AS scope
-                  ON scope.network_activity_id = activity.id
-                 AND scope.scope_kind = 'network_path'
-                 AND scope.scope_identity_json IN (SELECT scope_identity_json FROM network_activity_scopes WHERE scope_kind='network_path' GROUP BY scope_identity_json ORDER BY scope_identity_json LIMIT 17)
+                FROM network_activity_scopes AS scope INDEXED BY network_activity_scopes_lookup
+                CROSS JOIN network_activities AS activity INDEXED BY network_activities_status
+                  ON activity.id = scope.network_activity_id
+                WHERE scope.scope_kind = 'network_path'
+                  AND scope.scope_identity_json IN (SELECT scope_identity_json FROM network_activity_scopes WHERE scope_kind='network_path' GROUP BY scope_identity_json ORDER BY scope_identity_json LIMIT 17)
                 GROUP BY scope.scope_identity_json, activity.state
                 ORDER BY scope.scope_identity_json, activity.state
                 """,
@@ -7944,6 +8527,16 @@ class Database:
                 recent_window_ns,
                 8,
             )
+            scheduler = await logical_status.project(
+                connection, scheduler, now_utc_ns=captured_at_utc_ns
+            )
+            logical_owner_row = await (
+                await connection.execute(
+                    "SELECT EXISTS(SELECT 1 FROM logical_executions WHERE state='active')"
+                )
+            ).fetchone()
+            assert logical_owner_row is not None
+            has_active_logical_executions = bool(logical_owner_row[0])
 
         work_counts: dict[tuple[str, ...], dict[WorkState, int]] = {}
         for row in work_count_rows:
@@ -8036,7 +8629,7 @@ class Database:
             and connectivity_row[3] is not None
             and _integer(connectivity_row[3]) > captured_at_utc_ns
         )
-        return ActivitySnapshot(
+        snapshot = ActivitySnapshot(
             captured_at_utc_ns=captured_at_utc_ns,
             recent_window_ns=recent_window_ns,
             work_kinds=work_kinds,
@@ -8124,6 +8717,11 @@ class Database:
                 )
             ),
         )
+        return await logical_status.annotate_execution_owner(
+            snapshot,
+            self.path,
+            has_active_logical_executions=has_active_logical_executions,
+        )
 
     async def requested_work_for_requesters(
         self,
@@ -8202,12 +8800,13 @@ class Database:
                       )
                 )
                 SELECT
-                    count(*) FILTER (WHERE work.state = 'pending'),
-                    count(*) FILTER (WHERE work.state IN ('leased','cancelling')),
-                    count(*) FILTER (WHERE work.state = 'terminal_failure')
+                    count(*) FILTER (WHERE public.state = 'pending'),
+                    count(*) FILTER (WHERE public.state IN ('leased','cancelling')),
+                    count(*) FILTER (WHERE public.state = 'terminal_failure')
                 FROM requested
                 JOIN work_items AS work ON work.id = requested.work_item_id
-                WHERE work.state IN ('pending', 'leased', 'cancelling', 'terminal_failure')
+                JOIN logical_work_public_state AS public ON public.id=work.id
+                WHERE public.state IN ('pending', 'leased', 'cancelling', 'terminal_failure')
                 """,
                 (workspace_record_identifier, workspace_record_identifier),
             )
@@ -8227,14 +8826,15 @@ class Database:
                           FROM records AS workspace WHERE workspace.object_id=?
                       )
                 )
-                SELECT work.id, work.kind_parts_json, work.state, work.attempt,
+                SELECT work.id, work.kind_parts_json, public.state, work.attempt,
                        work.created_at_utc_ns, work.eligible_at_utc_ns,
-                       work.lease_expires_at_utc_ns, work.lease_owner,
+                       work.lease_expires_at_utc_ns, public.worker_identifier,
                        work.payload_json, work.result_json, work.error_json
                 FROM requested
                 JOIN work_items AS work ON work.id = requested.work_item_id
-                WHERE work.state IN ('pending', 'leased', 'cancelling')
-                ORDER BY work.state = 'leased' DESC, work.priority DESC,
+                JOIN logical_work_public_state AS public ON public.id=work.id
+                WHERE public.state IN ('pending', 'leased', 'cancelling')
+                ORDER BY public.state = 'leased' DESC, work.priority DESC,
                          work.created_at_utc_ns, work.id
                 LIMIT ?
                 """,
@@ -8256,7 +8856,7 @@ class Database:
                           FROM records AS workspace WHERE workspace.object_id=?
                       )
                 )
-                SELECT work.id, work.kind_parts_json, work.state, work.attempt,
+                SELECT work.id, work.kind_parts_json, public.state, work.attempt,
                        work.created_at_utc_ns, work.eligible_at_utc_ns,
                        NULL, NULL, work.payload_json, work.result_json, work.error_json,
                        (
@@ -8267,8 +8867,9 @@ class Database:
                        )
                 FROM requested
                 JOIN work_items AS work ON work.id = requested.work_item_id
-                WHERE work.state = 'terminal_failure' OR (
-                    work.state = 'completed'
+                JOIN logical_work_public_state AS public ON public.id=work.id
+                WHERE public.state = 'terminal_failure' OR (
+                    public.state = 'completed'
                     AND json_extract(work.result_json, '$.state') = 'completed_with_failures'
                 )
                 ORDER BY 12 DESC, work.created_at_utc_ns DESC, work.id
@@ -8649,7 +9250,7 @@ class Database:
                 not_before_utc_ns=retried_at_utc_ns,
             )
             cursor = await connection.execute(
-                "SELECT id FROM work_items WHERE kind_parts_json=? AND deduplication_identity_json=? AND state IN ('pending','leased') AND id<>?",
+                "SELECT id FROM work_items WHERE kind_parts_json=? AND deduplication_identity_json=? AND state IN ('pending','leased') AND logical_cancel_pending=0 AND id<>?",
                 (
                     _json(list(definition.kind)),
                     _json(list(definition.deduplication_identity)),
@@ -8871,6 +9472,7 @@ class Database:
                   AND json_extract(request.context_json, '$.track_identifier') = ?
                   AND work.kind_parts_json IN (?, ?)
                   AND work.state IN ('pending', 'leased')
+                  AND work.logical_cancel_pending=0
                 ORDER BY work.created_at_utc_ns DESC, work.id DESC
                 LIMIT 1
                 """,
@@ -8921,9 +9523,10 @@ class Database:
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
                 """
-                SELECT requested.key, work.state
+                SELECT requested.key, public.state
                 FROM json_each(?) AS requested
                 JOIN work_items AS work ON work.id = requested.value
+                JOIN logical_work_public_state AS public ON public.id=work.id
                 ORDER BY requested.key
                 """,
                 (_json(list(identifiers)),),
@@ -8943,7 +9546,7 @@ class Database:
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
                 """
-                SELECT requested.key, work.id, work.state, work.error_json,
+                SELECT requested.key, work.id, public.state, work.error_json,
                        (
                            SELECT max(event.sequence)
                            FROM work_events AS event
@@ -8952,6 +9555,7 @@ class Database:
                        )
                 FROM json_each(?) AS requested
                 JOIN work_items AS work ON work.id = requested.value
+                JOIN logical_work_public_state AS public ON public.id=work.id
                 ORDER BY requested.key
                 """,
                 (_json(list(identifiers)),),
@@ -9236,13 +9840,33 @@ class Database:
                 (work_item_identifier, FACEBOOK_EFFECTIVE_SEARCH_SCOPE_FAMILY, scope_json),
             )
             now_utc_ns = utc_now_ns()
-            await self._require_active_lease(
-                connection,
-                work_item_identifier=work_item_identifier,
-                lease_token=lease_token,
-                worker_identifier=worker_identifier,
-                now_utc_ns=now_utc_ns,
-            )
+            from carl.io.logical_phase import current_logical_phase
+
+            phase = current_logical_phase()
+            if phase is not None and phase.runner.storage.connections is self._connections:
+                execution = phase.runner.execution
+                if (
+                    execution.work_item_identifier,
+                    execution.token,
+                    execution.owner_identifier,
+                ) != (work_item_identifier, lease_token, worker_identifier):
+                    raise LeaseLostError("Effective route does not own the current logical phase")
+
+                def fence(raw: apsw.Connection) -> None:
+                    logical_execution_storage._owner(  # pyright: ignore[reportPrivateUsage]
+                        raw, execution.owner_identifier, execution.owner_epoch
+                    )
+                    _ = logical_execution_storage._active(raw, execution)  # pyright: ignore[reportPrivateUsage]
+
+                await connection.async_run(fence, cast("apsw.Connection", cast(object, connection)))
+            else:
+                await self._require_active_lease(
+                    connection,
+                    work_item_identifier=work_item_identifier,
+                    lease_token=lease_token,
+                    worker_identifier=worker_identifier,
+                    now_utc_ns=now_utc_ns,
+                )
             await connection.execute(
                 "INSERT OR IGNORE INTO work_scopes VALUES (?, 'network_path', ?)",
                 (work_item_identifier, scope_json),
@@ -9853,6 +10477,27 @@ class Database:
     ) -> None:
         """Publish immutable partial evidence while a fenced work attempt remains active."""
 
+        from carl.io.logical_phase import current_logical_phase
+
+        if (phase := current_logical_phase()) is not None:
+            from carl.io import logical_coordinator_checkpoint
+
+            await logical_coordinator_checkpoint.publish(
+                self,
+                phase,
+                work_item_identifier=work_item_identifier,
+                lease_token=lease_token,
+                worker_identifier=worker_identifier,
+                utc_now_ns=utc_now_ns,
+                operation_id=operation_id,
+                records=records,
+                artifacts=artifacts,
+                outputs=outputs,
+                checkpoint_result=checkpoint_result,
+                inputs=inputs,
+                fence_error=LeaseLostError,
+            )
+            return
         if _prepared is None:
             _prepared = self._prepare_checkpoint_publication(
                 records=records,
@@ -10354,10 +10999,11 @@ class Database:
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
                 """
-                SELECT work.id, work.kind_parts_json, work.state, work.attempt,
+                SELECT work.id, work.kind_parts_json, public.state, work.attempt,
                        work.result_json, work.error_json, work.eligible_at_utc_ns
                 FROM json_each(?) AS requested
                 CROSS JOIN work_items AS work ON work.id = requested.value
+                JOIN logical_work_public_state AS public ON public.id=work.id
                 ORDER BY CAST(requested.key AS INTEGER)
                 """,
                 (_json(list(identifiers)),),
@@ -10365,13 +11011,17 @@ class Database:
             rows = await cursor.fetchall()
         if len(rows) != len(identifiers):
             raise KeyError("One or more requested work items do not exist")
+        from carl.io.logical_phase import logical_work_result
+
         return tuple(
             {
                 "identifier": _text(row[0]),
                 "kind": decode_json(_text(row[1])),
                 "state": _text(row[2]),
                 "attempt": _integer(row[3]),
-                "result": None if row[4] is None else decode_json(_text(row[4])),
+                "result": logical_work_result(
+                    self._connections, _text(row[0]), None if row[4] is None else _text(row[4])
+                ),
                 "error": None if row[5] is None else decode_json(_text(row[5])),
                 "eligible_at_utc_ns": _integer(row[6]),
             }
@@ -11182,6 +11832,11 @@ class Database:
                   ) IS NOT NULL
               AND json_extract(review_record.value_json, '$.listing_identifier')
                   IN (SELECT value FROM json_each(?))
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM review_listing_retractions AS retraction
+                  WHERE retraction.review_record_id=review.id
+              )
             ORDER BY review.rowid, review.id
             """,
             parameters,
@@ -11268,8 +11923,10 @@ class Database:
         workspace_record_identifier: str,
         now_utc_ns: int,
         listing_identifiers: Sequence[str] = (),
+        claim_token: str | None = None,
+        owner_identifier: str | None = None,
     ) -> tuple[ReviewClaimLease, ...]:
-        """Return active claim groups, optionally limited to exact listing IDs."""
+        """Return active claim groups, optionally fenced to listing IDs, token or owner."""
 
         bindings: list[apsw.SQLiteValue] = [workspace_record_identifier, now_utc_ns]
         listing_filter = ""
@@ -11277,6 +11934,13 @@ class Database:
             placeholders = ", ".join("?" for _ in listing_identifiers)
             listing_filter = f" AND listing_identifier IN ({placeholders})"
             bindings.extend(listing_identifiers)
+        token_filter = ""
+        if claim_token is not None:
+            token_filter = " AND claim_token = ?"
+            bindings.append(claim_token)
+        if owner_identifier is not None:
+            token_filter += " AND owner_identifier = ?"
+            bindings.append(owner_identifier)
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
                 f"""
@@ -11287,6 +11951,7 @@ class Database:
                 WHERE workspace_record_id = ?
                   AND lease_expires_at_utc_ns > ?
                   {listing_filter}
+                  {token_filter}
                 ORDER BY claim_token, listing_identifier
                 """,
                 bindings,
@@ -11601,7 +12266,7 @@ class Database:
         ended_at_utc: str,
         duration_ns: int,
     ) -> ReleaseReviewClaimResult | None:
-        """Release one active claim group with ownership and token fencing."""
+        """Release remaining members or acknowledge an already ended owned lease."""
 
         async with self._connections.writer() as connection:
             replay = await self._review_mutation_replay(
@@ -11625,11 +12290,31 @@ class Database:
             )
             rows = await cursor.fetchall()
             if not rows:
-                return None
-            claim_identity = {(_text(row[0]), _text(row[1])) for row in rows}
-            if len(claim_identity) != 1:
-                raise RuntimeError("A review claim token spans inconsistent claim groups")
-            workspace_identifier, batch_identifier = next(iter(claim_identity))
+                # Successful review recording removes member claims. The
+                # immutable acquisition receipt still proves token ownership.
+                # Release grants no work, so an ended lease can return zero
+                # even after expiry without weakening renew/record fences.
+                cursor = await connection.execute(
+                    """
+                    SELECT json_extract(response_json, '$.lease.workspace_record_identifier'),
+                           json_extract(response_json, '$.lease.batch_record_identifier')
+                    FROM review_mutation_requests
+                    WHERE action = 'acquire_batch'
+                      AND json_extract(response_json, '$.lease.claim_token') = ?
+                      AND json_extract(response_json, '$.lease.owner_identifier') = ?
+                    LIMIT 1
+                    """,
+                    (claim_token, owner_identifier),
+                )
+                issued_lease = await cursor.fetchone()
+                if issued_lease is None:
+                    return None
+                workspace_identifier, batch_identifier = map(_text, issued_lease)
+            else:
+                claim_identity = {(_text(row[0]), _text(row[1])) for row in rows}
+                if len(claim_identity) != 1:
+                    raise RuntimeError("A review claim token spans inconsistent claim groups")
+                workspace_identifier, batch_identifier = next(iter(claim_identity))
             result = ReleaseReviewClaimResult(
                 claim_token=claim_token,
                 released_listing_count=len(rows),
@@ -11748,26 +12433,23 @@ class Database:
                 (workspace_record_identifier, now_utc_ns, *listing_identifiers),
             )
             active_rows = await cursor.fetchall()
-            if claim_token is None or claim_owner_identifier is None:
+            if claim_token is None and claim_owner_identifier is None:
                 if acquired_batch or active_rows:
                     return None
             else:
                 if batch_record_identifier is None or len(active_rows) != len(listing_identifiers):
                     return None
-                expected = {
-                    (
-                        listing_identifier,
-                        batch_record_identifier,
-                        claim_token,
-                        claim_owner_identifier,
+                if any(
+                    _text(row[1]) != batch_record_identifier
+                    or (claim_token is not None and _text(row[2]) != claim_token)
+                    or (
+                        claim_owner_identifier is not None
+                        and _text(row[3]) != claim_owner_identifier
                     )
-                    for listing_identifier in listing_identifiers
-                }
-                actual = {
-                    (_text(row[0]), _text(row[1]), _text(row[2]), _text(row[3]))
                     for row in active_rows
-                }
-                if actual != expected:
+                ):
+                    return None
+                if claim_token is not None and len({_text(row[3]) for row in active_rows}) != 1:
                     return None
 
             await self._begin_operation(
@@ -11797,18 +12479,20 @@ class Database:
                 ended_at_utc=ended_at_utc,
                 duration_ns=duration_ns,
             )
-            if claim_token is not None and claim_owner_identifier is not None:
+            if claim_token is not None or claim_owner_identifier is not None:
                 await connection.execute(
                     f"""
                     DELETE FROM review_listing_claims
                     WHERE workspace_record_id = ? AND batch_record_id = ?
-                      AND claim_token = ? AND owner_identifier = ?
+                      AND (? IS NULL OR claim_token = ?) AND (? IS NULL OR owner_identifier = ?)
                       AND listing_identifier IN ({placeholders})
                     """,
                     (
                         workspace_record_identifier,
                         batch_record_identifier,
                         claim_token,
+                        claim_token,
+                        claim_owner_identifier,
                         claim_owner_identifier,
                         *listing_identifiers,
                     ),
@@ -11832,6 +12516,8 @@ class Database:
         request_identifier: str,
         request_sha256: str,
         workspace_record_identifier: str,
+        claim_token: str | None = None,
+        claim_owner_identifier: str | None = None,
         expected_prior_review_identifiers: dict[str, str | None],
         component: Component,
         operation_identifier: str,
@@ -11862,15 +12548,35 @@ class Database:
                 return RecordWorkspaceBulkReviewResult.model_validate_json(encode_json(replay))
 
             now_utc_ns = utc_now_ns()
+            if claim_token is not None or claim_owner_identifier is not None:
+                cursor = await connection.execute(
+                    """SELECT DISTINCT owner_identifier FROM review_listing_claims
+                    WHERE workspace_record_id=? AND (? IS NULL OR claim_token=?)
+                      AND (? IS NULL OR owner_identifier=?)
+                      AND lease_expires_at_utc_ns>?""",
+                    (
+                        workspace_record_identifier,
+                        claim_token,
+                        claim_token,
+                        claim_owner_identifier,
+                        claim_owner_identifier,
+                        now_utc_ns,
+                    ),
+                )
+                matching_owners = await cursor.fetchall()
+                if not matching_owners or (claim_token is not None and len(matching_owners) != 1):
+                    return None
+                if claim_owner_identifier is None:
+                    claim_owner_identifier = _text(matching_owners[0][0])
+            own_claimed_count = 0
             if listing_identifiers:
                 cursor = await connection.execute(
                     """
-                    SELECT 1
+                    SELECT claim_token, owner_identifier
                     FROM review_listing_claims
                     WHERE workspace_record_id = ?
                       AND lease_expires_at_utc_ns > ?
                       AND listing_identifier IN (SELECT value FROM json_each(?))
-                    LIMIT 1
                     """,
                     (
                         workspace_record_identifier,
@@ -11878,7 +12584,22 @@ class Database:
                         _json(list(listing_identifiers)),
                     ),
                 )
-                if await cursor.fetchone() is not None:
+                active_claims = await cursor.fetchall()
+                if any(
+                    (claim_token is None and claim_owner_identifier is None)
+                    or (claim_token is not None and row[0] != claim_token)
+                    or (claim_owner_identifier is not None and row[1] != claim_owner_identifier)
+                    for row in active_claims
+                ):
+                    return None
+                own_claimed_count = len(active_claims)
+                if (
+                    claim_token is not None or claim_owner_identifier is not None
+                ) and own_claimed_count != len(listing_identifiers):
+                    # Claim credentials are selection boundaries, not permission to
+                    # include some owned claims in a larger unclaimed write.
+                    # Recheck membership in this publication transaction so
+                    # consumption/expiry after the read snapshot fails closed.
                     return None
                 current_reviews = await self._latest_listing_reviews(
                     connection,
@@ -11927,6 +12648,25 @@ class Database:
                 ended_at_utc=ended_at_utc,
                 duration_ns=duration_ns,
             )
+            if own_claimed_count:
+                await connection.execute(
+                    """DELETE FROM review_listing_claims
+                    WHERE workspace_record_id=? AND (? IS NULL OR claim_token=?)
+                      AND (? IS NULL OR owner_identifier=?)
+                      AND lease_expires_at_utc_ns>?
+                      AND listing_identifier IN (SELECT value FROM json_each(?))""",
+                    (
+                        workspace_record_identifier,
+                        claim_token,
+                        claim_token,
+                        claim_owner_identifier,
+                        claim_owner_identifier,
+                        now_utc_ns,
+                        _json(list(listing_identifiers)),
+                    ),
+                )
+                if await connection.changes() != own_claimed_count:
+                    raise RuntimeError("Review claims changed while bulk reviews were published")
             await self._record_review_mutation_response(
                 connection,
                 action=action,
@@ -12734,13 +13474,15 @@ class Database:
                            completed.sequence AS completion_sequence,
                            operation.ended_at_utc AS completed_at_utc
                     FROM requested_runs AS requested
-                    JOIN objects AS run ON run.id = requested.record_identifier
-                    JOIN records AS run_record ON run_record.object_id = run.id
-                    JOIN operations AS operation
+                    CROSS JOIN objects AS run INDEXED BY sqlite_autoindex_objects_1
+                      ON run.id = requested.record_identifier
+                    CROSS JOIN records AS run_record INDEXED BY sqlite_autoindex_records_1
+                      ON run_record.object_id = run.id
+                    CROSS JOIN operations AS operation INDEXED BY sqlite_autoindex_operations_1
                       ON operation.id = run.created_by_operation_id
-                    JOIN work_operations AS run_work
+                    CROSS JOIN work_operations AS run_work INDEXED BY sqlite_autoindex_work_operations_1
                       ON run_work.operation_id = run.created_by_operation_id
-                    JOIN work_events AS completed
+                    CROSS JOIN work_events AS completed INDEXED BY work_events_work_item
                       ON completed.work_item_id = run_work.work_item_id
                      AND {_facebook_search_publication_event("operation", "completed", run_identifier="run.id")}
                      AND completed.sequence <= ?
@@ -12781,8 +13523,9 @@ class Database:
                         INDEXED BY records_search_occurrence_run_position
                       ON json_extract(
                           occurrence.value_json, '$.search_run_identifier'
-                      ) = run.internal_identifier
-                    JOIN objects AS occurrence_object
+                      ) = +run.internal_identifier
+                    CROSS JOIN objects AS occurrence_object
+                        INDEXED BY sqlite_autoindex_objects_1
                       ON occurrence_object.id = occurrence.object_id
                      AND occurrence_object.kind_parts_json = ?
                     WHERE json_extract(
@@ -12875,13 +13618,15 @@ class Database:
                            completed.sequence AS completion_sequence,
                            operation.ended_at_utc AS completed_at_utc
                     FROM requested_runs AS requested
-                    JOIN objects AS run ON run.id = requested.record_identifier
-                    JOIN records AS run_record ON run_record.object_id = run.id
-                    JOIN operations AS operation
+                    CROSS JOIN objects AS run INDEXED BY sqlite_autoindex_objects_1
+                      ON run.id = requested.record_identifier
+                    CROSS JOIN records AS run_record INDEXED BY sqlite_autoindex_records_1
+                      ON run_record.object_id = run.id
+                    CROSS JOIN operations AS operation INDEXED BY sqlite_autoindex_operations_1
                       ON operation.id = run.created_by_operation_id
-                    JOIN work_operations AS run_work
+                    CROSS JOIN work_operations AS run_work INDEXED BY sqlite_autoindex_work_operations_1
                       ON run_work.operation_id = run.created_by_operation_id
-                    JOIN work_events AS completed
+                    CROSS JOIN work_events AS completed INDEXED BY work_events_work_item
                       ON completed.work_item_id = run_work.work_item_id
                      AND {_facebook_search_publication_event("operation", "completed", run_identifier="run.id")}
                      AND completed.sequence <= ?
@@ -12911,17 +13656,18 @@ class Database:
                                      ) AS INTEGER),
                                      occurrence.object_id
                         ) AS occurrence_rank
-                    FROM eligible_runs AS run
+                    FROM requested_listings AS listing
                     CROSS JOIN records AS occurrence
-                        INDEXED BY records_search_occurrence_run_position
+                        INDEXED BY records_search_occurrence_listing
+                      ON json_extract(
+                          occurrence.value_json, '$.listing_identifier'
+                      ) = +listing.listing_identifier
+                    JOIN eligible_runs AS run
                       ON json_extract(
                           occurrence.value_json, '$.search_run_identifier'
-                      ) = run.internal_identifier
-                    JOIN requested_listings AS listing
-                      ON listing.listing_identifier = json_extract(
-                          occurrence.value_json, '$.listing_identifier'
-                      )
-                    JOIN objects AS occurrence_object
+                      ) = +run.internal_identifier
+                    CROSS JOIN objects AS occurrence_object
+                        INDEXED BY sqlite_autoindex_objects_1
                       ON occurrence_object.id = occurrence.object_id
                      AND occurrence_object.kind_parts_json = ?
                     WHERE json_extract(
@@ -12967,6 +13713,7 @@ class Database:
         as_of_completion_sequence: int,
         maximum_per_listing: int,
         status_only: bool = False,
+        maximum_object_rowid: int | None = None,
     ) -> tuple[ListingObservationCandidate, ...]:
         """Return item observations only for a bounded exact listing-ID set."""
 
@@ -12976,7 +13723,11 @@ class Database:
             not identifier.isdecimal() for identifier in listing_identifiers
         ):
             raise ValueError("Projection listing identifiers are invalid")
-        if as_of_completion_sequence < 0 or not 1 <= maximum_per_listing <= 101:
+        if (
+            as_of_completion_sequence < 0
+            or not 1 <= maximum_per_listing <= 101
+            or (maximum_object_rowid is not None and maximum_object_rowid < 0)
+        ):
             raise ValueError("Projection observation bounds are invalid")
         observation_json = (
             """json_object(
@@ -13041,6 +13792,7 @@ class Database:
                         INDEXED BY sqlite_autoindex_objects_1
                       ON observation.id = matching.observation_identifier
                      AND observation.kind_parts_json = ?
+                     AND (? IS NULL OR observation.rowid<=?)
                     CROSS JOIN operations AS extraction_operation
                         INDEXED BY sqlite_autoindex_operations_1
                       ON extraction_operation.id = observation.created_by_operation_id
@@ -13085,6 +13837,8 @@ class Database:
                 (
                     _json(list(dict.fromkeys(listing_identifiers))),
                     _json(["carl", "facebook", "listing_observation"]),
+                    maximum_object_rowid,
+                    maximum_object_rowid,
                     as_of_completion_sequence,
                     _json(["carl", "http", "acquisition"]),
                     as_of_completion_sequence,
@@ -13118,6 +13872,7 @@ class Database:
         *,
         as_of_completion_sequence: int,
         maximum_per_listing: int,
+        maximum_object_rowid: int | None = None,
     ) -> tuple[SearchCardCandidate, ...]:
         """Return bounded retained search-card history for exact listing IDs."""
 
@@ -13127,7 +13882,11 @@ class Database:
             not identifier.isdecimal() for identifier in listing_identifiers
         ):
             raise ValueError("Projection listing identifiers are invalid")
-        if as_of_completion_sequence < 0 or not 1 <= maximum_per_listing <= 101:
+        if (
+            as_of_completion_sequence < 0
+            or not 1 <= maximum_per_listing <= 101
+            or (maximum_object_rowid is not None and maximum_object_rowid < 0)
+        ):
             raise ValueError("Projection search-card bounds are invalid")
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
@@ -13187,6 +13946,7 @@ class Database:
                         INDEXED BY sqlite_autoindex_objects_1
                       ON occurrence_object.id = matching.object_id
                      AND occurrence_object.kind_parts_json = ?
+                     AND (? IS NULL OR occurrence_object.rowid<=?)
                     CROSS JOIN operations AS operation
                         INDEXED BY sqlite_autoindex_operations_1
                       ON operation.id = occurrence_object.created_by_operation_id
@@ -13209,6 +13969,8 @@ class Database:
                 (
                     _json(list(dict.fromkeys(listing_identifiers))),
                     _json(["carl", "facebook", "search_listing_occurrence"]),
+                    maximum_object_rowid,
+                    maximum_object_rowid,
                     as_of_completion_sequence,
                     maximum_per_listing,
                 ),
@@ -13246,6 +14008,7 @@ class Database:
         listing_identifiers: Sequence[str],
         *,
         as_of_completion_sequence: int,
+        maximum_object_rowid: int | None = None,
     ) -> tuple[StatusObservationCandidate, ...]:
         """Return the newest published search-card status evidence per listing."""
 
@@ -13255,7 +14018,9 @@ class Database:
             not identifier.isdecimal() for identifier in listing_identifiers
         ):
             raise ValueError("Projection listing identifiers are invalid")
-        if as_of_completion_sequence < 0:
+        if as_of_completion_sequence < 0 or (
+            maximum_object_rowid is not None and maximum_object_rowid < 0
+        ):
             raise ValueError("Completion boundary must not be negative")
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
@@ -13320,6 +14085,7 @@ class Database:
                         INDEXED BY sqlite_autoindex_objects_1
                       ON occurrence_object.id = matching.object_id
                      AND occurrence_object.kind_parts_json = ?
+                     AND (? IS NULL OR occurrence_object.rowid<=?)
                     CROSS JOIN operations AS operation
                         INDEXED BY sqlite_autoindex_operations_1
                       ON operation.id = occurrence_object.created_by_operation_id
@@ -13349,6 +14115,8 @@ class Database:
                 (
                     _json(list(dict.fromkeys(listing_identifiers))),
                     _json(["carl", "facebook", "search_listing_occurrence"]),
+                    maximum_object_rowid,
+                    maximum_object_rowid,
                     as_of_completion_sequence,
                     _json(["carl", "facebook", "search_run"]),
                 ),
@@ -14820,8 +15588,46 @@ class Database:
             rows = await cursor.fetchall()
         return tuple(_text(row[0]) for row in rows)
 
-    async def saved_facebook_image_renditions(self) -> frozenset[tuple[str | None, str]]:
-        """Return only verified renditions; failed attempts never displace a saved file."""
+    async def saved_facebook_image_renditions(
+        self, renditions: Sequence[tuple[str | None, str]] | None = None
+    ) -> frozenset[tuple[str | None, str]]:
+        """Return saved exact rendition keys, optionally restricted to requested keys."""
+
+        if renditions is not None:
+            requested = tuple(dict.fromkeys(renditions))
+            if not requested:
+                return frozenset()
+            saved: set[tuple[str | None, str]] = set()
+            async with self._connections.reader() as connection:
+                for offset in range(0, len(requested), 1000):
+                    cursor = await connection.execute(
+                        """
+                        SELECT json_extract(requested.value, '$[0]'),
+                               json_extract(requested.value, '$[1]')
+                        FROM json_each(?) AS requested
+                        WHERE EXISTS (
+                            SELECT 1
+                            FROM records INDEXED BY records_saved_image_rendition
+                            JOIN objects ON objects.id = records.object_id
+                            WHERE json_extract(records.value_json, '$.state') = 'saved'
+                              AND json_extract(records.value_json, '$.original_url') IS NOT NULL
+                              AND json_extract(records.value_json, '$.original_url') =
+                                  json_extract(requested.value, '$[1]')
+                              AND json_extract(records.value_json, '$.source_photo_id') IS
+                                  json_extract(requested.value, '$[0]')
+                              AND objects.kind_parts_json = ?
+                        )
+                        """,
+                        (
+                            _json([list(key) for key in requested[offset : offset + 1000]]),
+                            _json(["carl", "facebook", "image_result"]),
+                        ),
+                    )
+                    saved.update(
+                        (None if row[0] is None else _text(row[0]), _text(row[1]))
+                        for row in await cursor.fetchall()
+                    )
+            return frozenset(saved)
 
         async with self._connections.reader() as connection:
             cursor = await connection.execute(
@@ -14849,21 +15655,18 @@ class Database:
                 SELECT json_extract(collection.payload_json, '$.reference.photo_id'),
                        json_extract(collection.payload_json, '$.reference.original_url'),
                        extraction.id
-                FROM work_items AS collection
-                JOIN work_items AS extraction
-                  ON extraction.id = json_extract(
-                      collection.result_json, '$.extraction_work_identifier'
-                  )
-                WHERE collection.kind_parts_json = ?
-                  AND collection.state = 'completed'
-                  AND extraction.kind_parts_json = ?
+                FROM work_items AS extraction INDEXED BY work_items_claim
+                CROSS JOIN work_items AS collection
+                  INDEXED BY work_items_completed_facebook_image_extraction
+                WHERE extraction.kind_parts_json = ?
                   AND extraction.state IN ('pending', 'leased')
+                  AND collection.kind_parts_json = '["carl","facebook","work","collect_image"]'
+                  AND collection.state = 'completed'
+                  AND json_extract(collection.result_json, '$.extraction_work_identifier') IS NOT NULL
+                  AND CAST(json_extract(collection.result_json, '$.extraction_work_identifier') AS TEXT) = extraction.id
                 ORDER BY collection.created_at_utc_ns, collection.id
                 """,
-                (
-                    _json(["carl", "facebook", "work", "collect_image"]),
-                    _json(["carl", "facebook", "work", "extract_image"]),
-                ),
+                (_json(["carl", "facebook", "work", "extract_image"]),),
             )
             rows = await cursor.fetchall()
         pending: dict[tuple[str | None, str], list[str]] = {}
@@ -15196,67 +15999,12 @@ class Database:
 
         if maximum_bytes is not None and (type(maximum_bytes) is not int or maximum_bytes < 0):
             raise ValueError("maximum_bytes must be a nonnegative integer or None")
-        async with self._connections.reader() as connection:
-            row = None
-            external_row = None
-            if maximum_bytes is not None:
-                cursor = await connection.execute(
-                    """
-                    SELECT artifacts.sha256, artifacts.size, artifacts.media_type,
-                           artifacts.representation_json, NULL,
-                           length(content.inline_bytes), 0 AS is_external
-                    FROM artifacts JOIN content USING (sha256, size)
-                    WHERE artifacts.object_id = ?
-                    UNION ALL
-                    SELECT sha256, size, media_type, representation_json,
-                           locator, NULL, 1 AS is_external
-                    FROM external_artifacts WHERE object_id = ?
-                    ORDER BY is_external
-                    LIMIT 1
-                    """,
-                    (identifier, identifier),
-                )
-                # Exhaust even the unique metadata result before any bounds
-                # error can retain this frame and its pooled reader snapshot.
-                metadata_rows = await cursor.fetchall()
-                if not metadata_rows:
-                    raise KeyError(identifier)
-                metadata_row = metadata_rows[0]
-                if metadata_row[6] == 0:
-                    if any(
-                        _integer(size) > maximum_bytes
-                        for size in (metadata_row[1], metadata_row[5])
-                    ):
-                        raise ValueError("Artifact exceeds maximum_bytes")
-                else:
-                    external_row = metadata_row[:5]
-            if external_row is None:
-                cursor = await connection.execute(
-                    """
-                    SELECT artifacts.sha256, artifacts.size, artifacts.media_type,
-                           artifacts.representation_json, content.inline_bytes
-                    FROM artifacts
-                    JOIN content USING (sha256, size)
-                    WHERE artifacts.object_id = ?
-                    """,
-                    (identifier,),
-                )
-                # Exhaust these unique-row queries before releasing the pooled
-                # reader. A later file error retains this frame in its traceback;
-                # an unstepped cursor would retain the reader's old WAL snapshot.
-                rows = await cursor.fetchall()
-                row = rows[0] if rows else None
-                if row is None:
-                    cursor = await connection.execute(
-                        """
-                        SELECT sha256, size, media_type, representation_json, locator
-                        FROM external_artifacts
-                        WHERE object_id = ?
-                        """,
-                        (identifier,),
-                    )
-                    external_rows = await cursor.fetchall()
-                    external_row = external_rows[0] if external_rows else None
+
+        from carl.io.artifact_reads import read_artifact_rows
+
+        row, external_row = await self._connections.run_read(
+            read_artifact_rows, identifier, maximum_bytes
+        )
         if row is not None:
             inline_bytes = row[4]
             if not isinstance(inline_bytes, bytes):

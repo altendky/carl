@@ -7,6 +7,7 @@ from carl.core.worker import CompletedWork, RetryWork, WorkOutcome
 def network_work_kind(kind: tuple[str, ...]) -> bool:
     return kind[:3] == ("carl", "ebay", "collect") or kind in {
         ("carl", "facebook", "work", "collect_search"),
+        ("carl", "facebook", "work", "collect_search_lane"),
         ("carl", "facebook", "work", "collect_item"),
         ("carl", "facebook", "work", "collect_image"),
     }

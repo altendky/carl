@@ -26,6 +26,7 @@ from carl.core.facebook_work import (
     COLLECT_SEARCH_WORK_KIND,
     LEGACY_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+    SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     CollectSearchPayload,
 )
 from carl.core.item_analysis import (
@@ -178,6 +179,7 @@ async def test_work_runtime_starts_and_cancels_cleanly(tmp_path: Path) -> None:
             ("carl", "marketplace", "work", "listing_pipeline"),
             ("carl", "travel", "refresh_listing"),
             ("carl", "travel", "setup_data"),
+            ("carl", "travel", "maintain_data"),
         }
         assert {
             capability.payload_schema_version
@@ -202,6 +204,7 @@ async def test_work_runtime_starts_and_cancels_cleanly(tmp_path: Path) -> None:
         } == {
             LEGACY_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
             PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+            SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
             COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
         }
         assert {
@@ -264,7 +267,7 @@ async def test_runtime_joins_workers_and_watchers_before_closing_shared_transpor
         del args
 
     monkeypatch.setattr(work_runtime, "SharedProtonWireproxyManager", lambda: manager)
-    monkeypatch.setattr(work_runtime.StageDispatcher, "run", worker_pool)
+    monkeypatch.setattr(work_runtime.LogicalRuntime, "run", worker_pool)
     monkeypatch.setattr(work_runtime, "prepare_worker_constraints", prepare_constraints)
 
     with anyio.fail_after(2):

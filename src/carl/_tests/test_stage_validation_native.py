@@ -79,9 +79,9 @@ async def test_public_validation_batches_fences_on_native_thread(
             counting = True
             try:
                 assert await database.validate_stage(lease, now_utc_ns=NOW + 1)
-                # One batch, the public permit execute/fetch pair, both
-                # reader snapshot checks, and optional network execute/fetch.
-                assert handoffs == (7 if network else 5)
+                # Native fence and resource batches, the reader snapshot check,
+                # and optional network execute/fetch.
+                assert handoffs == (5 if network else 3)
                 assert len(statements) == (9 if network else 8)
                 assert any("WITH RECURSIVE descendants" in sql for sql in statements)
                 assert len(threads) == 1 and threading.get_native_id() not in threads

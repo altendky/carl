@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from carl.core.executions import LogicalNetworkAdmission
 from carl.core.json import decode_json, encode_json
 from carl.core.models import (
     ArtifactDraft,
@@ -61,6 +62,8 @@ class StageDefinition(StrictModel):
     dependency_work_identifiers: tuple[str, ...] = Field(default=(), max_length=1000)
     checkpoint_inputs: tuple[NamedInput, ...] = Field(default=(), max_length=1000)
     resident_session_identifier: str | None = Field(default=None, min_length=1)
+    retain_resident_during_dependency_wait: bool = False
+    dependency_wait_deadline_utc_ns: int | None = Field(default=None, ge=0)
     network_activity: NetworkActivityDefinition | None = None
 
     @field_validator("kind", "dependency_work_identifiers")
@@ -72,6 +75,8 @@ class StageDefinition(StrictModel):
 
     @model_validator(mode="after")
     def validate_requirements(self) -> "StageDefinition":
+        if self.retain_resident_during_dependency_wait and self.resident_session_identifier is None:
+            raise ValueError("Retaining a waiting resident requires its session identity")
         if len(encode_json(self.payload).encode("utf-8")) > 65_536:
             raise ValueError("Stage payload exceeds the 64 KiB continuation limit")
         names = tuple(request.name for request in self.resources)
@@ -169,7 +174,7 @@ type StageOutcome = Annotated[
 class StageAttemptContext(AttemptContext):
     stage_identifier: str = Field(min_length=1)
     execution: int = Field(ge=1)
-    network_admission: NetworkActivityAdmission | None = None
+    network_admission: NetworkActivityAdmission | LogicalNetworkAdmission | None = None
     resident_session_identifier: str | None = Field(default=None, min_length=1)
 
 

@@ -6,6 +6,8 @@ from pathlib import Path
 import pytest
 
 from carl import travel_cli
+from carl._tests.test_configuration import _directories
+from carl._tests.test_ebay_item_workers import _run_next
 from carl.cli import app as cli_app
 from carl.core.review_errors import ReviewInputError
 from carl.core.travel_data import (
@@ -20,6 +22,8 @@ from carl.core.work import WorkCapability, WorkState
 from carl.io.sqlite import Database
 from carl.mcp_server import tool_definitions
 from carl.review import ReviewApplication
+from carl.travel_data_workers import build_travel_data_worker_registry
+from carl.travel_maintenance_workers import build_travel_maintenance_worker_registry
 
 
 class Manager:
@@ -45,6 +49,34 @@ class Manager:
         )
 
 
+@pytest.fixture(autouse=True)
+def _private_cli_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CLI interface tests explicitly emulate the separate worker at the wait seam."""
+
+    directories = _directories(tmp_path)
+    monkeypatch.setattr(travel_cli, "user_directories", lambda: directories)
+
+    async def complete(application: ReviewApplication, identifier: str):
+        if await application.database.work_state(identifier) is WorkState.PENDING:
+            definition = await application.database.work_definition(identifier)
+            registry = (
+                build_travel_data_worker_registry(application.travel_data_manager)
+                if definition.kind == TRAVEL_DATA_SETUP_WORK_KIND
+                else build_travel_maintenance_worker_registry(application.travel_data_manager)
+            )
+            await _run_next(
+                application.database, registry, application.new_identifier, definition.kind
+            )
+        work = await application.database.work(identifier)
+        if work["state"] != "completed":
+            error = work["error"]
+            assert isinstance(error, dict)
+            raise TravelDataFailure(str(error["kind"]), str(error["message"]))
+        return work["result"]
+
+    monkeypatch.setattr(ReviewApplication, "wait_for_worker_result", complete)
+
+
 def _successful_cli(arguments: list[str]) -> None:
     with pytest.raises(SystemExit) as exited:
         cli_app(arguments)
@@ -60,7 +92,7 @@ def test_cli_status_and_help_never_schedule_setup(
     assert json.loads(capsys.readouterr().out)["providers"] == []
     _successful_cli(["travel", "verify"])
     assert json.loads(capsys.readouterr().out)["providers"] == []
-    assert manager.status_calls == [False, True]
+    assert manager.status_calls == [False, False, False, True, False]
     assert not manager.setup_calls
     with pytest.raises(SystemExit) as exited:
         cli_app(["travel", "--help"])
@@ -108,7 +140,7 @@ def test_cli_setup_and_update_explicit_options_reach_manager(
             request.request_identifier,
         ]
     )
-    assert manager.setup_calls[2] == request
+    assert len(manager.setup_calls) == 2
 
 
 def test_cli_failed_setup_reports_action_and_exits_nonzero(
@@ -237,9 +269,13 @@ async def test_travel_mcp_registry_annotations_distinguish_reads_and_explicit_mu
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         application = ReviewApplication(database=database, repository_root=tmp_path)
         definitions = {tool.name: tool for tool in tool_definitions(application)}
-        for name in ("get_travel_data_status", "list_travel_datasets"):
+        for name in ("list_travel_datasets",):
             assert definitions[name].annotations.read_only_hint
-        for name in ("request_travel_data_setup", "activate_travel_dataset"):
+        for name in (
+            "request_travel_data_setup",
+            "activate_travel_dataset",
+            "get_travel_data_status",
+        ):
             annotations = definitions[name].annotations
             assert not annotations.read_only_hint
             assert annotations.idempotent_hint

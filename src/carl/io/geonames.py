@@ -1,7 +1,8 @@
 """Immutable GeoNames locality datasets and exact, entirely offline lookup.
 
 Coordinates describe localities or ZIP areas, never a seller's street address.
-No proximity or population ranking resolves ambiguous names implicitly.
+No proximity or population ranking resolves ambiguous names implicitly. An exact
+state-qualified postal locality can supply an approximate fallback coordinate.
 """
 
 import hashlib
@@ -131,6 +132,18 @@ class LocalGeonamesGeocoder:
                     # Primary/ascii names are explicit source evidence, unlike popularity or proximity.
                     # Keep uncertainty within the best matching tier; aliases only fill absent canonical names.
                     rows = [(row[1], row[2]) for row in matches if row[3] == matches[0][3]]
+                    if len(rows) > 1 and state is not None:
+                        # A city/state label can identify one postal locality
+                        # even when the populated-place dataset has several
+                        # exact names in that state. Use only independent exact
+                        # postal evidence, never rank the place candidates.
+                        postal_rows = connection.execute(
+                            "SELECT DISTINCT latitude, longitude FROM postal "
+                            "WHERE name = ? AND state_code = ? LIMIT 2",
+                            (city, state),
+                        ).fetchall()
+                        if len(postal_rows) == 1:
+                            rows = postal_rows
                 if not rows:
                     raise GeonamesFailure("geonames_location_not_found")
                 if len(rows) != 1:

@@ -33,6 +33,7 @@ from carl.core.facebook_work import (
     EXTRACT_ITEM_WORK_KIND,
     LEGACY_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+    SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     CollectItemPayload,
     CollectSearchPayload,
     ExtractItemPayload,
@@ -147,6 +148,10 @@ def build_routed_facebook_worker_registry(
     previous_search_capability = WorkCapability(
         kind=COLLECT_SEARCH_WORK_KIND,
         payload_schema_version=PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+    )
+    serial_search_capability = WorkCapability(
+        kind=COLLECT_SEARCH_WORK_KIND,
+        payload_schema_version=SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     )
     image_capability = WorkCapability(
         kind=COLLECT_IMAGE_WORK_KIND,
@@ -388,6 +393,12 @@ def build_routed_facebook_worker_registry(
             ),
             TypedWorkHandler(
                 capability=previous_search_capability,
+                component=facebook_components.require(COLLECT_FACEBOOK_SEARCH),
+                payload_type=CollectSearchPayload,
+                handler=collect_search,
+            ),
+            TypedWorkHandler(
+                capability=serial_search_capability,
                 component=facebook_components.require(COLLECT_FACEBOOK_SEARCH),
                 payload_type=CollectSearchPayload,
                 handler=collect_search,

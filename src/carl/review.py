@@ -52,6 +52,7 @@ from carl.core.composed_projection import (
     ListingStatus,
     ProjectionAnalysisDescriptor,
     ProjectionGalleryImageDescriptor,
+    ProjectionRevision,
     SavedImageProjectionCandidate,
     ScalarFieldValues,
     SearchAncestrySelection,
@@ -80,6 +81,8 @@ from carl.core.composed_projection import (
     select_search_card_preview,
     select_status,
     status_candidate_from_item_observation,
+    travel_filter_estimate_exclusion,
+    travel_filter_refresh_hint,
     truncate_analysis_selection,
     truncate_composed_gallery,
     validate_composed_listing_cursor_scope,
@@ -250,6 +253,10 @@ from carl.core.review_response_pages import (
     review_batch_page,
     workspace_batch_cursor_record_identifier,
 )
+from carl.core.review_retractions import (
+    RevertWorkspaceBulkReviewRequest,
+    RevertWorkspaceBulkReviewResult,
+)
 from carl.core.review_workspace import (
     ACQUIRE_REVIEW_BATCH,
     ADD_WORKSPACE_PRODUCT_GUIDE,
@@ -291,6 +298,7 @@ from carl.core.review_workspace import (
     CreateWorkspaceSearchResult,
     GetWorkspaceListingRequest,
     ListingIdsSelection,
+    ListingReviewInput,
     ListingReviewRecord,
     ListWorkspaceListingsRequest,
     RecordListingReviewsRequest,
@@ -314,6 +322,7 @@ from carl.core.review_workspace import (
     ReviewBatchSummary,
     ReviewClaimLease,
     ReviewClaimSummary,
+    ReviewProjectionRevisionReference,
     ReviewWorkset,
     ReviewWorksetConflict,
     ReviewWorksetSummary,
@@ -335,7 +344,6 @@ from carl.core.review_workspace import (
     WorkspaceDefaultProductGuideStateRecord,
     WorkspaceListingPage,
     WorkspaceListingReview,
-    WorkspaceListingSummary,
     WorkspaceProductGuideBinding,
     WorkspaceProductGuideBindingRecord,
     WorkspaceProductGuideVersionPolicy,
@@ -349,9 +357,16 @@ from carl.core.review_workspace import (
     classify_review_state,
     review_mutation_request_sha256,
 )
-from carl.core.travel import TravelDestination, TravelEstimate, TravelFilters, TravelService
+from carl.core.travel import (
+    TravelDestination,
+    TravelEstimate,
+    TravelFilters,
+    TravelService,
+    travel_estimate_is_current,
+)
 from carl.core.travel_data import (
     RequestTravelDataSetupResult,
+    TravelDataFailure,
     TravelDataProvider,
     TravelDatasetPage,
     TravelDataSetupRequest,
@@ -360,6 +375,11 @@ from carl.core.travel_data import (
     travel_data_work_identifier,
 )
 from carl.core.travel_locations import listing_travel_destination
+from carl.core.travel_maintenance import (
+    TravelMaintenanceIntent,
+    selected_datasets,
+    travel_maintenance_work,
+)
 from carl.core.travel_refresh import (
     TRAVEL_ESTIMATE_RECORD_KIND,
     RequestListingRouteRefresh,
@@ -372,6 +392,11 @@ from carl.core.travel_refresh import (
 )
 from carl.core.work import WorkEventKind, WorkRequester, WorkState
 from carl.core.work_cancellation import WorkCancellationResult, WorkCancellationSummary
+from carl.core.workspace_price_scope import workspace_price_eligibility, workspace_price_scope
+from carl.core.workspace_route_refresh import (
+    RequestWorkspaceRouteRefresh,
+    WorkspaceRouteRefreshResult,
+)
 from carl.core.workspace_search_results import (
     ListWorkspaceSearchResultsRequest,
     WorkspaceSearchResult,
@@ -398,6 +423,7 @@ from carl.facebook_analysis_workers import (
 )
 from carl.io.claude import ClaudeCli
 from carl.io.configuration import ConfigurationFailure, load_configuration
+from carl.io.execution_owner import execution_owner_active
 from carl.io.image_failures import refresh_image_failure_reason_counts
 from carl.io.paths import user_directories
 from carl.io.processes import database_process_snapshot
@@ -406,6 +432,7 @@ from carl.io.provenance import (
     process_invocation,
     source_tree_sha256_async,
 )
+from carl.io.review_retractions import revert_workspace_bulk_review as publish_bulk_review_reversion
 from carl.io.sqlite import Database
 from carl.io.travel_data import TravelDataManager
 from carl.marketplace_listing import ebay_observations, read_ebay_listing
@@ -455,13 +482,7 @@ def _review_acquisition_response(
     acquisition: ReviewBatchAcquisition, *, compact: bool
 ) -> ReviewBatchAcquisition | PagedReviewBatchAcquisition:
     if compact:
-        try:
-            return paged_review_acquisition(acquisition)
-        except ValueError:
-            # A published claim must remain recoverable even if unusually large
-            # immutable identity metadata cannot fit a typed summary page.
-            # The MCP boundary can page the exact original result in that case.
-            return acquisition
+        return paged_review_acquisition(acquisition)
     return acquisition
 
 
@@ -595,7 +616,14 @@ class ReviewApplication:
     )
 
     async def get_travel_data_status(self, verify: bool = False) -> TravelDataStatus:
-        return await self.travel_data_manager.status(verify=verify)
+        status = await self.travel_data_manager.status()
+        if not verify:
+            return status
+        identifier = await self._enqueue_travel_maintenance(
+            TravelMaintenanceIntent(action="verify", selection=selected_datasets(status))
+        )
+        result = await self.wait_for_worker_result(identifier)
+        return TravelDataStatus.model_validate_json(encode_json(result))
 
     async def list_travel_datasets(
         self, limit: int = 20, cursor: str | None = None
@@ -605,7 +633,55 @@ class ReviewApplication:
     async def activate_travel_dataset(
         self, provider: TravelDataProvider, dataset_identifier: str
     ) -> TravelDataStatus:
-        return await self.travel_data_manager.activate(provider, dataset_identifier)
+        identifier = await self._enqueue_travel_maintenance(
+            TravelMaintenanceIntent(
+                action="activate", provider=provider, dataset_identifier=dataset_identifier
+            )
+        )
+        result = await self.wait_for_worker_result(identifier)
+        return TravelDataStatus.model_validate_json(encode_json(result))
+
+    async def _enqueue_travel_maintenance(self, intent: TravelMaintenanceIntent) -> str:
+        enqueued = await self.database.enqueue_work(
+            travel_maintenance_work("travel-maintenance-" + self.new_identifier(), intent),
+            WorkRequester(
+                request_identifier=self.new_identifier(),
+                kind=("carl", "mcp", "request_travel_maintenance"),
+                identifier=intent.provider or "selected",
+                context={"intent": intent.model_dump(mode="json")},
+                scheduling=SchedulingContext(
+                    root_request_identifier=self.new_identifier(),
+                    service_class=SchedulingServiceClass.INTERACTIVE,
+                ),
+            ),
+            event_identifier=self.new_identifier(),
+            enqueued_at_utc_ns=self.utc_now_ns(),
+        )
+        return enqueued.work_item_identifier
+
+    async def wait_for_worker_result(self, identifier: str) -> JsonValue:
+        """Wait on durable status without executing the requested operation here."""
+
+        while True:
+            state = await self.database.work_state(identifier)
+            if state not in {WorkState.PENDING, WorkState.LEASED, WorkState.CANCELLING}:
+                break
+            if not execution_owner_active(self.database.path):
+                raise TravelDataFailure(
+                    "worker_required",
+                    f"Work {identifier} remains queued. Start `carl work --database {self.database.path}` to process it.",
+                )
+            await anyio.sleep(0.25)
+        work = await self.database.work(identifier)
+        if state is not WorkState.COMPLETED:
+            error = work.get("error")
+            if isinstance(error, dict) and isinstance(error.get("message"), str):
+                raise TravelDataFailure(str(error.get("kind", "worker_failed")), error["message"])
+            raise TravelDataFailure(
+                "worker_failed",
+                f"Work {identifier} ended in {state.value}; inspect its work status.",
+            )
+        return work.get("result")
 
     async def request_travel_data_setup(
         self, request: TravelDataSetupRequest
@@ -654,7 +730,7 @@ class ReviewApplication:
     async def _travel_origin_identity(self, *, enabled: bool) -> str | None:
         if not enabled or self.travel_service is None:
             return None
-        return await self.travel_service.origin_identity()
+        return await self.travel_service.cached_origin_identity()
 
     async def _travel_inputs(
         self,
@@ -727,7 +803,9 @@ class ReviewApplication:
         destinations, _ = await self._travel_inputs(
             projections, observations=observations, search_cards=search_cards
         )
-        origin_identity = await self.travel_service.origin_identity()
+        origin_identity = await self.travel_service.cached_origin_identity()
+        if origin_identity is None:
+            return tuple(item.model_copy(update={"route_estimate": None}) for item in projections)
         identities = {
             item.listing_identifier: travel_destination_identity(destination)
             for item, destination in zip(projections, destinations, strict=True)
@@ -739,35 +817,17 @@ class ReviewApplication:
             as_of_completion_sequence=projections[0].as_of_completion_sequence,
         )
         estimates: list[TravelEstimate | None] = [None] * len(projections)
-        missing: list[int] = []
         for index, item in enumerate(projections):
             stored = retained.get(item.listing_identifier)
-            if stored is None:
-                missing.append(index)
-            else:
+            if stored is not None:
                 identifier, value = stored
                 record = TravelEstimateRecord.model_validate(value)
-                if (
-                    record.estimate.expires_at_utc is None
-                    or datetime.fromisoformat(record.estimate.expires_at_utc).timestamp()
-                    <= self.utc_now_ns() / 1_000_000_000
-                ):
-                    missing.append(index)
+                if not travel_estimate_is_current(record.estimate, now_utc_ns=self.utc_now_ns()):
+                    continue
                 else:
                     estimates[index] = record.estimate.model_copy(
                         update={"record_identifier": identifier}
                     )
-        fetched = (
-            await self.travel_service.estimate_many(tuple(destinations[index] for index in missing))
-            if missing
-            else ()
-        )
-        if len(fetched) != len(missing):
-            raise ValueError("Travel service returned a mismatched estimate count")
-        for index, estimate in zip(missing, fetched, strict=True):
-            estimates[index] = estimate
-        if len(estimates) != len(projections):
-            raise ValueError("Travel service returned a mismatched estimate count")
         return tuple(
             projection.model_copy(update={"route_estimate": estimate})
             for projection, estimate in zip(projections, estimates, strict=True)
@@ -824,12 +884,11 @@ class ReviewApplication:
         payload = TravelRefreshPayload(
             request=request,
             destination=destinations[0],
-            origin_identity=await self.travel_service.origin_identity(),
             destination_identity=travel_destination_identity(destinations[0]),
             source_record_identifiers=sources[0],
         )
-        # Serialize request-ID replay checks with enqueue; source/provider work
-        # above deliberately occurs before taking the database writer.
+        # Origin resolution belongs to the worker. Intake captures only retained
+        # listing evidence before serializing request replay checks and enqueue.
         async with self.database.transaction():
             replay = await self._route_refresh_replay(request)
             if replay is not None:
@@ -865,6 +924,14 @@ class ReviewApplication:
             raise ReviewInputError("Record is not a supported route estimate")
         return TravelEstimateRecord.model_validate(value)
 
+    async def request_workspace_route_refresh(
+        self, request: RequestWorkspaceRouteRefresh
+    ) -> WorkspaceRouteRefreshResult:
+        """Queue one bounded page of workspace or batch route followups."""
+        from carl.workspace_route_refresh import request_workspace_route_refresh
+
+        return await request_workspace_route_refresh(self, request)
+
     async def _code_provenance(self) -> CodeProvenance:
         if self.code_provenance is not None:
             return await self.code_provenance()
@@ -886,8 +953,8 @@ class ReviewApplication:
             code_provenance=code_provenance,
             source_tree_sha256=source_tree_sha256,
             capabilities=(
-                ServerCapability(identity=("carl", "mcp", "instructions"), version=67),
-                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=50),
+                ServerCapability(identity=("carl", "mcp", "instructions"), version=71),
+                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=54),
                 ServerCapability(
                     identity=("carl", "facebook", "price_partition_search_only"), version=1
                 ),
@@ -934,8 +1001,12 @@ class ReviewApplication:
                 ServerCapability(identity=("carl", "facebook", "listing_availability"), version=1),
                 ServerCapability(identity=("carl", "review", "provenance_summary"), version=1),
                 ServerCapability(identity=("carl", "review", "composed_projection"), version=9),
-                ServerCapability(identity=("carl", "review", "workspace"), version=10),
-                ServerCapability(identity=("carl", "review", "workspace_bulk_review"), version=4),
+                ServerCapability(identity=("carl", "review", "workspace"), version=12),
+                ServerCapability(identity=("carl", "review", "workspace_bulk_review"), version=6),
+                ServerCapability(identity=("carl", "travel", "workspace_route_refresh"), version=1),
+                ServerCapability(
+                    identity=("carl", "review", "revert_workspace_bulk_review"), version=1
+                ),
                 ServerCapability(
                     identity=("carl", "review", "workspace_product_guides"), version=1
                 ),
@@ -1542,6 +1613,19 @@ class ReviewApplication:
             as_of_completion_sequence=as_of,
             maximum_runs=request.maximum_ancestry_runs,
         )
+        price_lineages = {
+            rule.track_identifier: await expand_search_runs(
+                self.database,
+                (rule.search_run_record_identifier,),
+                as_of_completion_sequence=as_of,
+                maximum_runs=request.maximum_ancestry_runs,
+            )
+            for rule in (
+                ()
+                if request.workspace_price_scope is None
+                else request.workspace_price_scope.tracks
+            )
+        }
         membership_candidates_with_lookahead = (
             await self.database.facebook_projection_membership_candidates(
                 tuple(
@@ -1574,6 +1658,10 @@ class ReviewApplication:
         selected_warnings: dict[str, tuple[str, ...]] = {}
         nontravel_filters = request.filters.model_copy(update={"travel": TravelFilters()})
         examined = 0
+        travel_estimate_missing_count = 0
+        travel_estimate_unavailable_count = 0
+        travel_refresh_listing_identifiers: list[str] = []
+        travel_refresh_after = None
         last_examined = None
         evidence_chunk_size = 100
         for chunk_start in range(0, len(membership_candidates), evidence_chunk_size):
@@ -1581,6 +1669,19 @@ class ReviewApplication:
             listing_identifiers = tuple(
                 candidate.candidate.listing_identifier for candidate in chunk
             )
+            price_memberships: dict[str, list[str]] = {}
+            if request.workspace_price_scope is not None:
+                for occurrence in await self.database.facebook_projection_membership_occurrences(
+                    listing_identifiers,
+                    tuple(
+                        (run.record_identifier, run.internal_search_run_identifier)
+                        for run in ancestry.runs
+                    ),
+                    as_of_completion_sequence=as_of,
+                ):
+                    price_memberships.setdefault(occurrence.listing_identifier, []).append(
+                        occurrence.search_run_record_identifier
+                    )
             observations = await self.database.facebook_projection_item_observations(
                 listing_identifiers,
                 as_of_completion_sequence=as_of,
@@ -1615,6 +1716,7 @@ class ReviewApplication:
 
             chunk_projections: list[ComposedListingProjection] = []
             matching_analyses: dict[str, bool] = {}
+            price_eligibility: dict[str, bool] = {}
             route_candidates: list[ComposedListingProjection] = []
             for membership_candidate in chunk:
                 listing_identifier = membership_candidate.candidate.listing_identifier
@@ -1650,9 +1752,22 @@ class ReviewApplication:
                     maximum_gallery_images=0,
                     warnings=listing_warnings,
                 )
+                price_eligible, price_warnings = workspace_price_eligibility(
+                    None if projection.price is None else projection.price.value,
+                    marketplace=Marketplace.FACEBOOK,
+                    membership_runs=price_memberships.get(listing_identifier, ()),
+                    scope=request.workspace_price_scope,
+                    lineages=price_lineages,
+                )
+                projection = projection.model_copy(
+                    update={
+                        "warnings": tuple(dict.fromkeys((*projection.warnings, *price_warnings)))
+                    }
+                )
                 chunk_projections.append(projection)
                 matching_analyses[listing_identifier] = matching_analysis_present
-                if composed_listing_matches_filters(
+                price_eligibility[listing_identifier] = price_eligible
+                if price_eligible and composed_listing_matches_filters(
                     projection,
                     nontravel_filters,
                     matching_analysis_present=matching_analysis_present,
@@ -1679,11 +1794,24 @@ class ReviewApplication:
                 listing_identifier = projection.listing_identifier
                 examined += 1
                 last_examined = membership_candidate.candidate
+                if listing_identifier in enriched_by_identifier:
+                    excluded_route = travel_filter_estimate_exclusion(
+                        projection.route_estimate, request.filters.travel
+                    )
+                    travel_estimate_missing_count += excluded_route == "missing"
+                    travel_estimate_unavailable_count += excluded_route == "unavailable"
+                    if (
+                        excluded_route == "missing"
+                        and len(travel_refresh_listing_identifiers)
+                        < request.maximum_travel_refresh_listings
+                    ):
+                        travel_refresh_listing_identifiers.append(listing_identifier)
+                        travel_refresh_after = membership_candidate.candidate
                 listing_observations = frozen_observations.get(listing_identifier, ())
                 listing_search_cards = frozen_search_cards.get(listing_identifier, ())
                 listing_statuses = tuple(statuses_by_listing.get(listing_identifier, ()))
                 listing_analyses = analyses_by_listing.get(listing_identifier, ())
-                if composed_listing_matches_filters(
+                if price_eligibility[listing_identifier] and composed_listing_matches_filters(
                     projection,
                     request.filters,
                     matching_analysis_present=matching_analyses[listing_identifier],
@@ -1765,6 +1893,34 @@ class ReviewApplication:
                 examined == request.maximum_candidate_listings_examined
                 and candidate_lookahead_present
             ),
+            travel_estimate_missing_count=travel_estimate_missing_count,
+            travel_estimate_unavailable_count=travel_estimate_unavailable_count,
+            travel_refresh_listing_identifiers=tuple(travel_refresh_listing_identifiers),
+            travel_refresh_listings_truncated=(
+                travel_estimate_missing_count > len(travel_refresh_listing_identifiers)
+            ),
+            travel_refresh_next_cursor=(
+                encode_composed_listing_cursor(
+                    ComposedListingCursor(
+                        as_of_completion_sequence=as_of,
+                        scope_sha256=composed_listing_cursor_scope_sha256(
+                            request, travel_origin_identity=travel_origin_identity
+                        ),
+                        after_membership_completion_sequence=(
+                            travel_refresh_after.search_run_completion_sequence
+                        ),
+                        after_listing_identifier=travel_refresh_after.listing_identifier,
+                    )
+                )
+                if travel_refresh_after is not None
+                and travel_estimate_missing_count > len(travel_refresh_listing_identifiers)
+                else next_cursor
+            ),
+            travel_refresh_hint=travel_filter_refresh_hint(
+                missing_count=travel_estimate_missing_count,
+                unavailable_count=travel_estimate_unavailable_count,
+                routing_configured=self.travel_service is not None,
+            ),
             listings=final_listings,
             next_cursor=next_cursor,
         )
@@ -1772,82 +1928,10 @@ class ReviewApplication:
     async def list_workspace_listings(
         self, request: ListWorkspaceListingsRequest
     ) -> WorkspaceListingPage:
-        """Return a compact index over completed search tracks in a workspace."""
+        """Browse bounded retained scalars without composing full review evidence."""
+        from carl.workspace_listing_index import list_workspace_index
 
-        workspace = await self.get_review_workspace(request.workspace_record_identifier)
-        current_runs = tuple(
-            track.current_search_run_record_identifier
-            for track in workspace.search_tracks
-            if track.enabled and track.current_search_run_record_identifier is not None
-        )
-        if not current_runs and not workspace.search_tracks:
-            current_runs = (workspace.search_run_record_identifier,)
-        if not current_runs:
-            raise ReviewInputError("The workspace has no completed search track")
-        requested_guide = request.filters.product_guide_record_identifier
-        if (
-            requested_guide is not None
-            and requested_guide != workspace.product_guide_record_identifier
-        ):
-            raise ReviewInputError("Workspace listing filters cannot select a different guide")
-        filters = request.filters.model_copy(
-            update={"product_guide_record_identifier": workspace.product_guide_record_identifier}
-        )
-        page = await self.list_composed_search(
-            ListComposedSearchRequest(
-                search_run_record_identifier=current_runs[0],
-                additional_search_run_record_identifiers=current_runs[1:],
-                filters=filters,
-                maximum_ancestry_runs=request.maximum_search_runs,
-                maximum_gallery_images_per_listing=0,
-                maximum_analyses_per_listing=0,
-                maximum_observations_per_listing=(request.maximum_observations_per_listing),
-                maximum_candidate_listings_examined=(request.maximum_candidate_listings_examined),
-                page_size=request.page_size,
-                cursor=request.cursor,
-                include_travel=request.include_travel,
-            )
-        )
-        return WorkspaceListingPage(
-            as_of_completion_sequence=page.as_of_completion_sequence,
-            selected_search_run_record_identifier=(page.selected_search_run_record_identifier),
-            included_ancestry_run_count=page.included_ancestry_run_count,
-            older_ancestry_truncated=page.older_ancestry_truncated,
-            examined_candidate_listing_count=page.examined_candidate_listing_count,
-            candidate_examination_limit_reached=(page.candidate_examination_limit_reached),
-            listings=tuple(
-                WorkspaceListingSummary(
-                    listing_identifier=listing.listing_identifier,
-                    canonical_source_url=listing.canonical_source_url,
-                    status=listing.status.value,
-                    title=None if listing.title is None else listing.title.value,
-                    price=None if listing.price is None else listing.price.value,
-                    location=None if listing.location is None else listing.location.value,
-                    condition=None if listing.condition is None else listing.condition.value,
-                    shipping=None if listing.shipping is None else listing.shipping.value,
-                    last_sale=None if listing.last_sale is None else listing.last_sale.value,
-                    preview_image_url=(
-                        None
-                        if listing.preview_image is None
-                        else listing.preview_image.descriptor.original_url
-                    ),
-                    description_available=listing.description is not None,
-                    seller_available=listing.seller is not None,
-                    referenced_image_count=(
-                        None if listing.gallery is None else listing.gallery.referenced_image_count
-                    ),
-                    saved_image_count=(
-                        None if listing.gallery is None else listing.gallery.saved_image_count
-                    ),
-                    analysis_available=(bool(listing.analyses) or listing.analyses_truncated),
-                    projection_revision_sha256=(listing.projection_revision.aggregate_sha256),
-                    warnings=listing.warnings,
-                    route_estimate=listing.route_estimate,
-                )
-                for listing in page.listings
-            ),
-            next_cursor=page.next_cursor,
-        )
+        return await list_workspace_index(self, request)
 
     async def list_workspace_search_results(
         self, request: ListWorkspaceSearchResultsRequest
@@ -2155,7 +2239,29 @@ class ReviewApplication:
                 "scalar_comparison_available": baseline is not None,
             }
         )
-        return compact_workspace_listing(listing) if request.compact else listing
+        if not request.compact:
+            return listing
+        analysis_texts: dict[str, str | None] = {}
+        analysis_records = (
+            await self.database.records_by_identifiers(
+                tuple(
+                    analysis.descriptor.analysis_record_identifier for analysis in listing.analyses
+                )
+            )
+            if listing.analyses
+            else ()
+        )
+        for identifier, kind, _, value in analysis_records:
+            if kind not in {
+                ("carl", "facebook", "item_analysis"),
+                ("carl", "ebay", "item_analysis"),
+            } or not isinstance(value, dict):
+                raise ValueError("Item analysis record is malformed")
+            text = value.get("analysis_text")
+            if text is not None and not isinstance(text, str):
+                raise ValueError("Item analysis text is malformed")
+            analysis_texts[identifier] = text
+        return compact_workspace_listing(listing, analysis_texts=analysis_texts)
 
     async def list_search_runs(self, query: str | None = None, limit: int = 50) -> SearchRunPage:
         if query is not None and (not query or query != query.strip()):
@@ -2519,7 +2625,7 @@ class ReviewApplication:
             return None
 
     async def _workspace_search_tracks(
-        self, workspace: ReviewWorkspace
+        self, workspace: ReviewWorkspace, *, include_work_history: bool = True
     ) -> tuple[WorkspaceSearchTrack, ...]:
         initial_kind, _, initial_value = await self.database.get_record(
             workspace.search_run_record_identifier
@@ -2553,7 +2659,9 @@ class ReviewApplication:
             )
         }
         if initial_kind == MARKETPLACE_SEARCH_KIND:
-            search = await self.get_marketplace_search(workspace.search_run_record_identifier)
+            search = await self.get_marketplace_search(
+                workspace.search_run_record_identifier, include_work_history=include_work_history
+            )
             tracks = {}
             for target in search.targets:
                 successful = tuple(
@@ -2602,7 +2710,8 @@ class ReviewApplication:
             requester_identifier=workspace.record_identifier,
         )
         creation_work = [
-            await self.database.work(identifier) for identifier in creation_identifiers
+            await self.database.work(identifier, include_history=include_work_history)
+            for identifier in creation_identifiers
         ]
         for work in sorted(
             creation_work,
@@ -2650,7 +2759,9 @@ class ReviewApplication:
             )
             if not isinstance(track_identifier, str) or track_identifier not in tracks:
                 raise RuntimeError("Revised initial search lost its workspace track")
-            work = await self.database.work(str(edge["work_identifier"]))
+            work = await self.database.work(
+                str(edge["work_identifier"]), include_history=include_work_history
+            )
             track = tracks[track_identifier]
             result = work.get("result")
             run = result.get("search_run_record_identifier") if isinstance(result, dict) else None
@@ -2670,7 +2781,7 @@ class ReviewApplication:
             requester_identifier=workspace.record_identifier,
         )
         refresh_work_by_identifier = {
-            identifier: await self.database.work(identifier)
+            identifier: await self.database.work(identifier, include_history=include_work_history)
             for identifier in {str(edge["work_identifier"]) for edge in refresh_edges}
         }
         refresh_items = tuple(
@@ -2771,7 +2882,9 @@ class ReviewApplication:
             )
         return tuple(tracks.values())
 
-    async def get_review_workspace(self, record_identifier: str) -> ReviewWorkspace:
+    async def get_review_workspace(
+        self, record_identifier: str, *, include_work_history: bool = True
+    ) -> ReviewWorkspace:
         stored = await self._stored_review_workspace(record_identifier)
         workspace = await self._workspace_identity(stored)
         (
@@ -2791,7 +2904,9 @@ class ReviewApplication:
                 "product_guide_record_identifier": default_guide_record_identifier,
                 "product_guide_bindings": guide_bindings,
                 "default_product_guide_binding_identifier": (default_guide_binding_identifier),
-                "search_tracks": await self._workspace_search_tracks(workspace),
+                "search_tracks": await self._workspace_search_tracks(
+                    workspace, include_work_history=include_work_history
+                ),
             }
         )
 
@@ -3729,19 +3844,32 @@ class ReviewApplication:
     async def _review_batch_workspace_cursor(
         self, workspace_record_identifier: str, cursor: str | None
     ) -> str | None:
-        batch_identifier = workspace_batch_cursor_record_identifier(cursor)
+        from carl.core.review_response_pages import travel_batch_cursor_record_identifier
+
+        travel_batch_identifier = travel_batch_cursor_record_identifier(cursor)
+        batch_identifier = travel_batch_identifier or workspace_batch_cursor_record_identifier(
+            cursor
+        )
         if batch_identifier is None:
             return cursor
         batch = await self.get_review_batch(batch_identifier)
         if batch.workspace_record_identifier != workspace_record_identifier:
             raise ReviewInputError("Review batch continuation belongs to another workspace")
-        if batch.next_cursor is None:
+        continuation = (
+            batch.travel_refresh_next_cursor
+            if travel_batch_identifier is not None
+            else batch.next_cursor
+        )
+        if continuation is None:
             raise ReviewInputError("Review batch has no workspace continuation")
-        if workspace_batch_cursor_record_identifier(batch.next_cursor) is not None:
+        if (
+            workspace_batch_cursor_record_identifier(continuation) is not None
+            or travel_batch_cursor_record_identifier(continuation) is not None
+        ):
             raise ReviewInputError(
                 "Stored review batch continuation must be a raw workspace cursor"
             )
-        return batch.next_cursor
+        return continuation
 
     async def _build_review_batch_candidate(
         self,
@@ -3749,7 +3877,9 @@ class ReviewApplication:
         *,
         created_at_utc_ns: int,
     ) -> ReviewBatch:
-        workspace = await self.get_review_workspace(request.workspace_record_identifier)
+        workspace = await self.get_review_workspace(
+            request.workspace_record_identifier, include_work_history=False
+        )
         current_runs = self._workspace_current_search_runs(workspace)
         if not current_runs:
             raise ReviewInputError("The workspace has no completed active search track")
@@ -3760,6 +3890,11 @@ class ReviewApplication:
             request.workspace_record_identifier, request.cursor
         )
         scanned_pages = 0
+        travel_missing_count = 0
+        travel_unavailable_count = 0
+        travel_refresh_listing_identifiers: dict[str, None] = {}
+        travel_refresh_listings_truncated = False
+        travel_refresh_next_cursor = None
         while len(selected) < request.page_size and scanned_pages < request.maximum_scan_pages:
             page = await self.list_composed_search(
                 ListComposedSearchRequest(
@@ -3773,11 +3908,29 @@ class ReviewApplication:
                     maximum_gallery_images_per_listing=10,
                     maximum_analyses_per_listing=5,
                     page_size=request.page_size - len(selected),
+                    maximum_travel_refresh_listings=max(
+                        1, request.page_size - len(travel_refresh_listing_identifiers)
+                    ),
                     cursor=cursor,
                     include_travel=request.include_travel,
+                    workspace_price_scope=workspace_price_scope(workspace.search_tracks),
                 )
             )
             scanned_pages += 1
+            travel_missing_count += page.travel_estimate_missing_count
+            travel_unavailable_count += page.travel_estimate_unavailable_count
+            travel_refresh_listings_truncated |= page.travel_refresh_listings_truncated
+            for listing in page.travel_refresh_listing_identifiers:
+                if listing not in travel_refresh_listing_identifiers:
+                    if len(travel_refresh_listing_identifiers) < request.page_size:
+                        travel_refresh_listing_identifiers[listing] = None
+                    else:
+                        travel_refresh_listings_truncated = True
+            if (
+                len(travel_refresh_listing_identifiers) >= request.page_size
+                and travel_refresh_next_cursor is None
+            ):
+                travel_refresh_next_cursor = page.travel_refresh_next_cursor
             identifiers = tuple(item.listing_identifier for item in page.listings)
             prior_by_listing = await self._latest_listing_reviews(
                 workspace.record_identifier, identifiers
@@ -3836,6 +3989,31 @@ class ReviewApplication:
             items=tuple(selected),
             next_cursor=cursor,
             scanned_page_count=scanned_pages,
+            scan_stop_reason=(
+                "exhausted"
+                if cursor is None
+                else "batch_full"
+                if len(selected) >= request.page_size
+                else "scan_limit"
+            ),
+            travel_estimate_missing_count=travel_missing_count,
+            travel_estimate_unavailable_count=travel_unavailable_count,
+            route_refresh_required=travel_missing_count > 0,
+            travel_refresh_hint=travel_filter_refresh_hint(
+                missing_count=travel_missing_count,
+                unavailable_count=travel_unavailable_count,
+                routing_configured=self.travel_service is not None,
+            ),
+            travel_refresh_listing_identifiers=tuple(travel_refresh_listing_identifiers),
+            travel_refresh_listings_truncated=(
+                travel_refresh_listings_truncated
+                or travel_missing_count > len(travel_refresh_listing_identifiers)
+            ),
+            travel_refresh_next_cursor=(
+                travel_refresh_next_cursor
+                if len(travel_refresh_listing_identifiers) >= request.page_size
+                else cursor
+            ),
         )
         return batch
 
@@ -4059,12 +4237,17 @@ class ReviewApplication:
                 for item in batch.items
             }
         )
+        resolved_reviews: list[tuple[ListingReviewInput, ProjectionRevision]] = []
         for review in request.reviews:
             if batch is not None:
                 expected = batch_revisions.get(review.listing_identifier)
                 if expected is None:
                     raise ReviewInputError("A reviewed listing is not in the review batch")
-                if expected != review.projection_revision:
+                if isinstance(review.projection_revision, ReviewProjectionRevisionReference):
+                    if expected.aggregate_sha256 != review.projection_revision.aggregate_sha256:
+                        raise ReviewInputError("A review revision does not match the review batch")
+                    review = review.model_copy(update={"projection_revision": expected})
+                elif expected != review.projection_revision:
                     raise ReviewInputError("A review revision does not match the review batch")
             else:
                 current_runs = self._workspace_current_search_runs(workspace)
@@ -4084,6 +4267,9 @@ class ReviewApplication:
                 if current.projection_revision != review.projection_revision:
                     raise ReviewInputError("A review revision is no longer current")
                 reviewed_scalars[review.listing_identifier] = projection_scalar_fields(current)
+            if not isinstance(review.projection_revision, ProjectionRevision):
+                raise ReviewInputError("An aggregate-only review revision requires a review batch")
+            resolved_reviews.append((review, review.projection_revision))
         started_utc_ns = self.utc_now_ns()
         started_monotonic_ns = self.monotonic_ns()
         recorded_at = _utc_text(started_utc_ns)
@@ -4093,18 +4279,18 @@ class ReviewApplication:
                 workspace_record_identifier=workspace.record_identifier,
                 batch_record_identifier=request.batch_record_identifier,
                 listing_identifier=review.listing_identifier,
-                projection_revision=review.projection_revision,
+                projection_revision=revision,
                 inspected=review.inspected,
                 disposition=review.disposition,
                 note=review.note,
                 recorded_at_utc=recorded_at,
                 scalar_fields_snapshot=(
                     reviewed_scalars[review.listing_identifier]
-                    if review.projection_revision.recipe_version == 2
+                    if revision.recipe_version == 2
                     else None
                 ),
             )
-            for review in request.reviews
+            for review, revision in resolved_reviews
         )
         provenance = await self._code_provenance()
         ended_utc_ns = self.utc_now_ns()
@@ -4180,7 +4366,9 @@ class ReviewApplication:
         current_runs = self._workspace_current_search_runs(workspace)
         if not current_runs:
             raise ReviewInputError("The workspace has no completed active search track")
-        if await scope_contains_ebay(self.database, current_runs):
+        if selected_listing_identifiers is not None or await scope_contains_ebay(
+            self.database, current_runs
+        ):
             return await self._marketplace_workspace_projections(
                 workspace,
                 maximum_candidate_listings_examined=maximum_candidate_listings_examined,
@@ -4203,21 +4391,27 @@ class ReviewApplication:
         maximum_candidate_listings_examined: int,
         selected_listing_identifiers: tuple[str, ...] | None = None,
         require_complete_ancestry: bool = True,
+        precomputed_memberships: dict[str, SearchMembershipProjection] | None = None,
     ) -> tuple[int, int, tuple[ComposedListingProjection, ...]]:
         """Batch Facebook review evidence once, including within mixed workspaces."""
 
-        ancestry = await self._projection_search_scope(
-            current_runs[0],
-            current_runs[1:],
-            as_of_completion_sequence=as_of,
-            maximum_runs=100,
+        ancestry = (
+            await self._projection_search_scope(
+                current_runs[0],
+                current_runs[1:],
+                as_of_completion_sequence=as_of,
+                maximum_runs=100,
+            )
+            if precomputed_memberships is None
+            else None
         )
-        if require_complete_ancestry and ancestry.older_ancestry_truncated:
+        if require_complete_ancestry and ancestry is not None and ancestry.older_ancestry_truncated:
             raise ReviewInputError(
                 "Bulk review requires complete workspace search ancestry within 100 runs"
             )
         included_runs = tuple(
-            (run.record_identifier, run.internal_search_run_identifier) for run in ancestry.runs
+            (run.record_identifier, run.internal_search_run_identifier)
+            for run in (() if ancestry is None else ancestry.runs)
         )
         if selected_listing_identifiers is None:
             membership_with_lookahead = (
@@ -4247,19 +4441,27 @@ class ReviewApplication:
 
         membership_occurrences: list[SearchMembershipOccurrenceCandidate] = []
         chunk_size = 100
-        for start in range(0, len(listing_identifiers), chunk_size):
-            membership_occurrences.extend(
-                await self.database.facebook_projection_membership_occurrences(
-                    listing_identifiers[start : start + chunk_size],
-                    included_runs,
-                    as_of_completion_sequence=as_of,
+        if precomputed_memberships is None:
+            for start in range(0, len(listing_identifiers), chunk_size):
+                membership_occurrences.extend(
+                    await self.database.facebook_projection_membership_occurrences(
+                        listing_identifiers[start : start + chunk_size],
+                        included_runs,
+                        as_of_completion_sequence=as_of,
+                    )
                 )
-            )
         membership_by_listing: dict[str, list[SearchMembershipOccurrenceCandidate]] = {}
         for occurrence in membership_occurrences:
             membership_by_listing.setdefault(occurrence.listing_identifier, []).append(occurrence)
         listing_identifiers = tuple(
-            identifier for identifier in listing_identifiers if identifier in membership_by_listing
+            identifier
+            for identifier in listing_identifiers
+            if identifier
+            in (
+                membership_by_listing
+                if precomputed_memberships is None
+                else precomputed_memberships
+            )
         )
         if not listing_identifiers:
             return as_of, candidate_listings_examined, ()
@@ -4306,6 +4508,22 @@ class ReviewApplication:
                 )
             )
 
+        # Whole-workspace review follows current track intent. Explicit worksets
+        # and frozen selections retain their originally selected historical IDs.
+        price_scope = (
+            workspace_price_scope(workspace.search_tracks)
+            if selected_listing_identifiers is None
+            else None
+        )
+        price_lineages = {
+            rule.track_identifier: await expand_search_runs(
+                self.database,
+                (rule.search_run_record_identifier,),
+                as_of_completion_sequence=as_of,
+                maximum_runs=100,
+            )
+            for rule in (() if price_scope is None else price_scope.tracks)
+        }
         projections: list[ComposedListingProjection] = []
         for listing_identifier in listing_identifiers:
             warnings = tuple(
@@ -4333,15 +4551,60 @@ class ReviewApplication:
                 maximum_analyses=0,
                 maximum_gallery_images=0,
                 gallery=galleries.get(listing_identifier),
-                membership=compose_search_membership(
-                    listing_identifier=listing_identifier,
-                    ancestry=ancestry,
-                    occurrences=membership_by_listing.get(listing_identifier, ()),
+                membership=(
+                    precomputed_memberships.get(listing_identifier)
+                    if precomputed_memberships is not None
+                    else compose_search_membership(
+                        listing_identifier=listing_identifier,
+                        ancestry=ancestry,
+                        occurrences=membership_by_listing.get(listing_identifier, ()),
+                    )
+                    if ancestry is not None
+                    else None
                 ),
                 warnings=warnings,
             )
-            projections.append(projection)
+            price_eligible, price_warnings = workspace_price_eligibility(
+                None if projection.price is None else projection.price.value,
+                marketplace=Marketplace.FACEBOOK,
+                membership_runs=tuple(
+                    occurrence.search_run_record_identifier
+                    for occurrence in membership_by_listing.get(listing_identifier, ())
+                ),
+                scope=price_scope,
+                lineages=price_lineages,
+            )
+            if price_eligible:
+                projections.append(
+                    projection.model_copy(
+                        update={
+                            "warnings": tuple(
+                                dict.fromkeys((*projection.warnings, *price_warnings))
+                            )
+                        }
+                    )
+                )
         return as_of, candidate_listings_examined, tuple(projections)
+
+    async def revert_workspace_bulk_review(
+        self, request: RevertWorkspaceBulkReviewRequest
+    ) -> RevertWorkspaceBulkReviewResult:
+        """Retract one bulk operation's reviews while retaining its audit history."""
+        started = self.utc_now_ns()
+        monotonic_started = self.monotonic_ns()
+        provenance = await self._code_provenance()
+        ended = self.utc_now_ns()
+        return await publish_bulk_review_reversion(
+            self.database,
+            request,
+            operation_identifier=self.new_identifier(),
+            new_identifier=self.new_identifier,
+            provenance=provenance,
+            invocation=process_invocation(),
+            started_at_utc=_utc_text(started),
+            ended_at_utc=_utc_text(ended),
+            duration_ns=max(0, self.monotonic_ns() - monotonic_started),
+        )
 
     async def record_workspace_bulk_review(
         self, request: RecordWorkspaceBulkReviewRequest
@@ -4363,7 +4626,9 @@ class ReviewApplication:
 
         started_at_utc_ns = self.utc_now_ns()
         started_monotonic_ns = self.monotonic_ns()
-        workspace = await self.get_review_workspace(request.workspace_record_identifier)
+        workspace = await self.get_review_workspace(
+            request.workspace_record_identifier, include_work_history=False
+        )
         source_input: NamedInput | None = None
         selected_identifiers: tuple[str, ...] | None
         if isinstance(request.selection, WorksetBulkReviewSelection):
@@ -4390,6 +4655,37 @@ class ReviewApplication:
             selected_identifiers = tuple(item.listing_identifier for item in snapshot.items)
         else:
             selected_identifiers = None
+
+        if request.claim_token is not None or request.claim_owner_identifier is not None:
+            claims = await self.database.active_review_claims(
+                workspace_record_identifier=workspace.record_identifier,
+                now_utc_ns=self.utc_now_ns(),
+                claim_token=request.claim_token,
+                owner_identifier=request.claim_owner_identifier,
+            )
+            if (
+                not claims
+                or (request.claim_token is not None and len(claims) != 1)
+                or (
+                    request.claim_owner_identifier is not None
+                    and claims[0].owner_identifier != request.claim_owner_identifier
+                )
+            ):
+                raise ReviewInputError(
+                    "The supplied claim is missing, expired, or owned elsewhere; no reviews were recorded"
+                )
+            members = tuple(
+                dict.fromkeys(
+                    identifier for claim in claims for identifier in claim.listing_identifiers
+                )
+            )
+            selected_identifiers = (
+                members
+                if selected_identifiers is None
+                else tuple(
+                    identifier for identifier in selected_identifiers if identifier in members
+                )
+            )
 
         as_of, examined, projections = await self._workspace_bulk_review_projections(
             workspace,
@@ -4489,6 +4785,8 @@ class ReviewApplication:
                 request_identifier=request.request_identifier,
                 request_sha256=request_sha256,
                 workspace_record_identifier=workspace.record_identifier,
+                claim_token=request.claim_token,
+                claim_owner_identifier=request.claim_owner_identifier,
                 expected_prior_review_identifiers={
                     projection.listing_identifier: (
                         None if prior is None else prior.record_identifier
@@ -4520,6 +4818,10 @@ class ReviewApplication:
         except ValueError as error:
             raise ReviewInputError(str(error)) from error
         if published is None:
+            if request.claim_token is not None:
+                raise ReviewInputError(
+                    "The supplied claim is missing, expired, or owned elsewhere, or a selected listing was claimed or reviewed concurrently; no reviews were recorded"
+                )
             raise ReviewInputError(
                 "A selected listing was claimed or reviewed concurrently; no reviews were recorded"
             )
@@ -4782,7 +5084,9 @@ class ReviewApplication:
             if record.search_record_identifier == search_record_identifier
         )
 
-    async def get_marketplace_search(self, record_identifier: str) -> MarketplaceSearch:
+    async def get_marketplace_search(
+        self, record_identifier: str, *, include_work_history: bool = True
+    ) -> MarketplaceSearch:
         """Return one search group with every target and retained execution."""
 
         search = await self._require_marketplace_search_record(record_identifier)
@@ -4805,7 +5109,9 @@ class ReviewApplication:
         for execution in execution_records:
             if execution.search_record_identifier != record_identifier:
                 continue
-            work = await self.database.work(execution.work_identifier)
+            work = await self.database.work(
+                execution.work_identifier, include_history=include_work_history
+            )
             result = work.get("result")
             run_identifier: str | None = None
             classification: EbaySearchResponseClassification | None = None
@@ -5863,6 +6169,7 @@ class ReviewApplication:
             search=base_payload,
             maximum_items=request.maximum_items,
             maximum_images=request.maximum_images,
+            workspace_record_identifier=workspace_identifier,
             item_routing=("decodo", "personal", request.decodo_route),
             image_routing=request.requested_image_network_path,
         )
@@ -5938,6 +6245,7 @@ class ReviewApplication:
             search=search,
             maximum_items=request.maximum_items,
             maximum_images=request.maximum_images,
+            workspace_record_identifier=workspace_identifier,
         )
         refresh_identifier = self.new_identifier()
         enqueued = await self.database.enqueue_work(
@@ -7929,7 +8237,7 @@ class ReviewApplication:
                 gallery_stale_listing_identifiers_truncated=len(stale_gallery_listings) > 20,
                 gallery_warnings=_json_strings(result_mapping.get("gallery_warnings"))[:20],
                 image_failure_reason_counts=await refresh_image_failure_reason_counts(
-                    self.database, work_identifier
+                    self.database, work_identifier, checkpoint=result_mapping
                 ),
                 active_phase=search_refresh_phase(
                     state=state,

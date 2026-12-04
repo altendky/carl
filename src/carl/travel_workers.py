@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 from carl.core.components import Component, ComponentId
 from carl.core.models import NamedInput, NamedOutput, RecordDraft
-from carl.core.travel import TravelEstimate
+from carl.core.travel import TravelEstimate, travel_estimate_outside_coverage
 from carl.core.travel_refresh import (
     REFRESH_LISTING_ROUTE_WORK_KIND,
     TRAVEL_ESTIMATE_RECORD_KIND,
@@ -35,6 +35,11 @@ async def _refresh(
     _context: AttemptContext,
     dependencies: TravelWorkerDependencies,
 ) -> WorkOutcome:
+    if payload.origin_identity is None:
+        payload = payload.model_copy(
+            update={"origin_identity": await dependencies.service.origin_identity()}
+        )
+    assert payload.origin_identity is not None
     estimates = await dependencies.service.refresh_many(
         (payload.destination,), expected_origin_identity=payload.origin_identity
     )
@@ -47,6 +52,8 @@ def travel_refresh_outcome(
     payload: TravelRefreshPayload,
     estimate: TravelEstimate,
     dependencies: TravelWorkerDependencies,
+    *,
+    origin_identity: str | None = None,
 ) -> WorkOutcome:
     """Publish the existing route schema independently from physical query execution."""
     if estimate.unavailable_reason == "origin_changed":
@@ -57,9 +64,20 @@ def travel_refresh_outcome(
                 "listing_identifier": payload.request.listing_identifier,
             },
         )
+    origin_identity = payload.origin_identity or origin_identity
+    if origin_identity is None:
+        return TerminalFailureWork(
+            error={"kind": "origin_unavailable"},
+            result={
+                "state": "origin_unavailable",
+                "listing_identifier": payload.request.listing_identifier,
+            },
+        )
     record_identifier = dependencies.new_identifier()
     recorded_at = dependencies.utc_now().astimezone(UTC)
-    if estimate.expires_at_utc is None:
+    if travel_estimate_outside_coverage(estimate):
+        estimate = estimate.model_copy(update={"expires_at_utc": None})
+    elif estimate.expires_at_utc is None:
         estimate = estimate.model_copy(
             update={
                 "expires_at_utc": (
@@ -70,7 +88,7 @@ def travel_refresh_outcome(
     record = TravelEstimateRecord(
         record_identifier=record_identifier,
         listing_id=payload.request.listing_identifier,
-        origin_identity=payload.origin_identity,
+        origin_identity=origin_identity,
         destination_identity=payload.destination_identity,
         destination=payload.destination,
         estimate=estimate,

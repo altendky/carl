@@ -1,11 +1,13 @@
 """Pure protocol extraction for Facebook Marketplace search pages."""
 
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
 from pydantic import Field
 
 from carl.core.facebook import parse_json_blocks
 from carl.core.facebook_search import SearchPageFacts
+from carl.core.facebook_work import FacebookSearchRequest
 from carl.core.json import decode_json
 from carl.core.models import JsonStringEnumeration, JsonValue, StrictModel
 
@@ -28,6 +30,11 @@ class SearchProtocolIssueKind(JsonStringEnumeration):
     MALFORMED_PAGINATION_RESPONSE = "malformed_pagination_response"
     GRAPHQL_ERRORS = "graphql_errors"
     GRAPHQL_RATE_LIMITED = "graphql_rate_limited"
+    LISTING_PRICE_OUTSIDE_REQUESTED_RANGE = "listing_price_outside_requested_range"
+    LISTING_CURRENCY_MISMATCH = "listing_currency_mismatch"
+    LISTING_PRICE_UNAVAILABLE = "listing_price_unavailable"
+    LISTING_CURRENCY_UNAVAILABLE = "listing_currency_unavailable"
+    APPLIED_PRICE_BOUNDS_MISMATCH = "applied_price_bounds_mismatch"
 
 
 class SearchBootstrapResponseKind(JsonStringEnumeration):
@@ -108,6 +115,7 @@ class SearchProtocolIssue(StrictModel):
     source: SearchSourceReference | None = None
     edge_index: int | None = Field(default=None, ge=0)
     provider_code: int | None = None
+    occurrence_count: int | None = Field(default=None, ge=1)
 
 
 class AppliedSearchConfiguration(StrictModel):
@@ -137,6 +145,7 @@ class IgnoredSearchEdge(StrictModel):
     edge_index: int = Field(ge=0)
     source: SearchSourceReference
     original: JsonValue
+    reason: str | None = None
 
 
 class SearchPageExtraction(StrictModel):
@@ -726,10 +735,122 @@ def parse_route_definition_frames(body: str) -> tuple[SearchRouteDefinitionFrame
     return tuple(frames)
 
 
+def _finite_price_amount(value: JsonValue) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return amount if amount.is_finite() else None
+
+
+def _apply_requested_price_bounds(
+    page: SearchPageExtraction,
+    configuration: AppliedSearchConfiguration | None,
+    request: FacebookSearchRequest,
+) -> tuple[SearchPageExtraction, tuple[SearchProtocolIssue, ...]]:
+    """Keep paid evidence, exclude known out-of-range prices, and flag unknowns.
+
+    Facebook can include recommendations outside the requested price interval.
+    Missing prices remain unknown; a missing currency is never synthesized from
+    the request, even when its numeric amount can be checked against USD bounds.
+    """
+
+    price = request.price
+    if price is None:
+        return page, ()
+    accepted: list[SearchListingOccurrence] = []
+    ignored = list(page.ignored_edges)
+    counts: dict[SearchProtocolIssueKind, tuple[SearchSourceReference | None, int | None, int]] = {}
+
+    def note(
+        kind: SearchProtocolIssueKind,
+        source: SearchSourceReference | None,
+        edge_index: int | None = None,
+    ) -> None:
+        previous = counts.get(kind)
+        counts[kind] = (
+            (source, edge_index, 1)
+            if previous is None
+            else (previous[0], previous[1], previous[2] + 1)
+        )
+
+    if configuration is not None and configuration.browse_request_parameters is not None:
+        parameters = configuration.browse_request_parameters
+        expected = {
+            "filter_price_lower_bound": (price.minimum or Decimal(0)) * 100,
+            "filter_price_upper_bound": None if price.maximum is None else price.maximum * 100,
+        }
+        mismatch = False
+        for key, bound in expected.items():
+            if key not in parameters:
+                continue
+            raw = parameters[key]
+            actual = _finite_price_amount(raw)
+            if (raw is not None and actual is None) or actual != bound:
+                mismatch = True
+        if mismatch:
+            note(
+                SearchProtocolIssueKind.APPLIED_PRICE_BOUNDS_MISMATCH,
+                configuration.sources[0] if configuration.sources else None,
+            )
+
+    for occurrence in page.listing_occurrences:
+        raw_price = occurrence.original.get("listing_price")
+        raw_price = raw_price if isinstance(raw_price, dict) else {}
+        raw_currency = raw_price.get("currency")
+        currency = (
+            raw_currency.strip().upper()
+            if isinstance(raw_currency, str) and raw_currency.strip()
+            else None
+        )
+        amount = _finite_price_amount(raw_price.get("amount"))
+        reason = None
+        if currency is not None and currency != price.currency:
+            reason = SearchProtocolIssueKind.LISTING_CURRENCY_MISMATCH
+        elif amount is not None and (
+            (price.minimum is not None and amount < price.minimum)
+            or (price.maximum is not None and amount > price.maximum)
+        ):
+            reason = SearchProtocolIssueKind.LISTING_PRICE_OUTSIDE_REQUESTED_RANGE
+        if currency is None:
+            note(
+                SearchProtocolIssueKind.LISTING_CURRENCY_UNAVAILABLE,
+                occurrence.source,
+                occurrence.edge_index,
+            )
+        if amount is None:
+            note(
+                SearchProtocolIssueKind.LISTING_PRICE_UNAVAILABLE,
+                occurrence.source,
+                occurrence.edge_index,
+            )
+        if reason is None:
+            accepted.append(occurrence)
+        else:
+            note(reason, occurrence.source, occurrence.edge_index)
+            ignored.append(
+                IgnoredSearchEdge(
+                    edge_index=occurrence.edge_index,
+                    source=occurrence.source,
+                    original=occurrence.original,
+                    reason=reason.value,
+                )
+            )
+    return page.model_copy(
+        update={"listing_occurrences": tuple(accepted), "ignored_edges": tuple(ignored)}
+    ), tuple(
+        SearchProtocolIssue(kind=kind, source=source, edge_index=index, occurrence_count=count)
+        for kind, (source, index, count) in counts.items()
+    )
+
+
 def extract_search_route_definition(
     body: str,
     *,
     acquisition_record_identifier: str,
+    requested_search: FacebookSearchRequest | None = None,
 ) -> SearchRouteDefinitionExtraction:
     frames = parse_route_definition_frames(body)
     issues = [
@@ -767,6 +888,9 @@ def extract_search_route_definition(
         acquisition_record_identifier=acquisition_record_identifier,
     )
     issues.extend(page_issues)
+    if page is not None and requested_search is not None:
+        page, price_issues = _apply_requested_price_bounds(page, configuration, requested_search)
+        issues.extend(price_issues)
     return SearchRouteDefinitionExtraction(
         frames=frames,
         applied_configuration=configuration,

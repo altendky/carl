@@ -18,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, ToolAnnotations
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from carl.core.activity import ActivitySnapshot
 from carl.core.analysis_batch import (
@@ -90,6 +90,10 @@ from carl.core.review_response_pages import (
     GetReviewBatchPageRequest,
     ReviewBatchPage,
 )
+from carl.core.review_retractions import (
+    RevertWorkspaceBulkReviewRequest,
+    RevertWorkspaceBulkReviewResult,
+)
 from carl.core.review_workspace import (
     AcquireReviewBatchRequest,
     AddWorkspaceProductGuideRequest,
@@ -119,6 +123,7 @@ from carl.core.review_workspace import (
     ReviewClaimLease,
     ReviewWorkset,
     ReviewWorksetConflict,
+    ReviewWorksetSummary,
     ReviewWorkspace,
     ReviewWorkspaceActivity,
     ReviseWorkspaceSearchTrackRequest,
@@ -150,6 +155,10 @@ from carl.core.travel_refresh import (
     TravelEstimateRecord,
 )
 from carl.core.work_cancellation import WorkCancellationResult
+from carl.core.workspace_route_refresh import (
+    RequestWorkspaceRouteRefresh,
+    WorkspaceRouteRefreshResult,
+)
 from carl.core.workspace_search_results import (
     ListWorkspaceSearchResultsRequest,
     WorkspaceSearchResultsPage,
@@ -212,16 +221,22 @@ class RecordClaimedListingReviewsRequest(StrictModel):
     request_identifier: str = Field(min_length=1, max_length=200)
     workspace_record_identifier: str = Field(min_length=1)
     batch_record_identifier: str = Field(min_length=1)
-    claim_token: str = Field(min_length=1)
-    claim_owner_identifier: str = Field(min_length=1, max_length=200)
+    claim_token: str | None = Field(default=None, min_length=1)
+    claim_owner_identifier: str | None = Field(default=None, min_length=1, max_length=200)
     reviews: Sequence[ListingReviewInput] = Field(min_length=1, max_length=100)
 
     @field_validator("request_identifier", "claim_owner_identifier")
     @classmethod
-    def validate_identifiers(cls, value: str) -> str:
-        if value != value.strip():
+    def validate_identifiers(cls, value: str | None) -> str | None:
+        if value is not None and value != value.strip():
             raise ValueError("Request and owner identifiers must be trimmed")
         return value
+
+    @model_validator(mode="after")
+    def validate_claim_credentials(self) -> RecordClaimedListingReviewsRequest:
+        if self.claim_token is None and self.claim_owner_identifier is None:
+            raise ValueError("Supply an active claim token or claim owner identifier")
+        return self
 
     @field_validator("reviews")
     @classmethod
@@ -413,8 +428,8 @@ MCP servers do not run workers. Keep `carl work` or `carl monitor --work` runnin
 should progress. Review with list_composed_search or get_composed_listing, fetching full reports or
 images only when needed. Marketplace evidence reads compose a projection at a fixed database
 completion boundary. When routing is configured, listing and review reads additionally return
-cached driving distance/time estimates from the local configured origin, requesting missing
-estimates from the configured openrouteservice or local OSRM provider. Local OSRM uses a prepared
+cached driving distance/time estimates from the local configured origin. Workspace refreshes queue
+route estimates through the configured openrouteservice or local OSRM provider. Local OSRM uses a prepared
 road dataset without hosted Matrix requests; text-only locations may still use the separately
 configured geocoder. Provider selection is explicit, with no automatic fallback. Set
 travel.geocoding_provider="geonames" for offline US city/state/ZIP conversion. Use
@@ -426,9 +441,12 @@ OSRM builds require osmium-tool on PATH and substantial memory/disk; the previou
 used about 23 GiB peak RAM and 30 minutes preparation. GeoNames downloads full US localities and
 ZIPs. Setup verifies a new immutable version before activation; old versions remain installed.
 Use list_travel_datasets for paged versions and activate_travel_dataset to roll back. Full
-verify=true status and activation hash all selected files and can take time; prefer CLI
-carl travel verify / activate for a large routing dataset if MCP timeouts are restrictive. Set
-include_travel=false to skip routing requests; active
+verify=true status and activation queue exact dataset maintenance on the execution worker and wait
+for its retained result. If no worker runs, the durable job remains queued and the error identifies it.
+Listing reads use retained route estimates. Workspace refreshes queue route followups asynchronously;
+wait for workspace route work to finish and acquire a fresh batch before applying strict travel filters.
+Use request_listing_route_refresh for an individual missing or outdated estimate. Set
+include_travel=false to skip retained routing estimates; active
 filters.travel thresholds still require estimates. Travel filters accept maximum_driving_distance_miles
 and maximum_driving_duration_minutes; unknown destinations remain visible unless include_unknown=false.
 Estimates use approximate seller locations and are separate from reviewed evidence and its revision.
@@ -439,6 +457,15 @@ route metrics and retains its location inputs. get_work_status returns estimate_
 when finished; get_listing_route_estimate reads that exact record. Composed reads prefer the latest
 retained estimate matching the current origin and listing location, including explicit unavailable
 results. Changed inputs cannot reuse an old record. This does not refresh marketplace pages or images.
+Ready estimates expire after seven days by default. request_workspace_route_refresh queues
+route-only work for up to 100 candidates per call across the workspace's retained active ancestry;
+optionally pass batch_record_identifier to restrict membership to that frozen batch. It uses
+current status/location inputs, defaults to available listings and missing/expired estimates,
+and skips current ready or settled outside-coverage estimates. Reviews and claims do not restrict
+these route requests. Follow its next_cursor with a new request_identifier until has_more=false;
+replay an identical request to recover its receipt. No geocoding/routing runs during intake.
+Batch travel_estimate_missing_count is a scan-local count before review-state/claim filtering;
+it can include reviewed or claimed listings and is not an eligible review count or workspace total.
 Status, scalar fields, a coherent
 gallery, analyses, and membership select evidence independently and can have different ages;
 the boundary does not imply that their sources were observed together. Re-extraction does not
@@ -484,13 +511,25 @@ request_search_refresh and request_workspace_refresh dispatch from the retained 
 budget. eBay accepts maximum_pages and acquisition_stack overrides; Facebook traversal and route
 overrides are not eBay settings and are rejected there. Analysis dispatches from retained observation
 provenance and uses exact saved gallery and seller-description evidence for either source. Use list_workspace_listings for a
-compact, available-only page over the deduplicated union of every track and its refresh ancestry;
-search absence alone does not mark an older listing unavailable. Use get_workspace_listing only
+compact, available-only page over the deduplicated union of every track and its refresh ancestry.
+It examines at most 500 candidates per call, defaults to a 10-second scan deadline (maximum 30),
+and defaults to an 18,000-byte response budget. Rows are ordered by listing identifier.
+Follow next_cursor even after an empty page; scan_stop_reason explains a partial scan.
+On time_limit with an unchanged cursor, increase maximum_scan_seconds rather than repeatedly
+submitting the same budget. Legacy listing cursors require a fresh scan.
+Use location_query for a literal, case-insensitive location substring, or text_query to match
+title, location or condition. These filters inspect retained scalar evidence, not descriptions.
+Preview URLs are opt-in with include_preview_images; exact image counts, analyses and review
+revision hashes require get_workspace_listing. Progress is reported every two seconds when
+the client supplies a progress token. Search absence alone does not mark an older listing unavailable.
+Use get_workspace_listing only
 when the full composed fields and evidence for one exact listing are needed. Use
 set_workspace_search_track_enabled to remove a track from
 or restore it to the active union without deleting its retained history.
-Facebook and eBay acquisition phases share the configured HTTP and CPU resource budgets, with
-bounded resident sessions for stateful requests. They have no additional built-in route-capacity or
+Facebook and eBay acquisition phases share the configured HTTP resource budget, with bounded
+resident sessions for stateful requests. CPU phases are unmetered in the logical worker;
+physical calls still drain before ownership is released, and callback/thread bounds still apply.
+Providers add no separate CPU capacity limit. They have no additional built-in route-capacity or
 temporal pacing limit. Explicit user schedules and custom constraints remain in force. If an initial track search
 exhausts a transient transport or session failure, get_workspace_work_status reports it under
 failed_work and successful=false; call retry_workspace_search_track with that stable track ID to
@@ -526,10 +565,17 @@ unfinished members with release_review_claim. Successful review recording releas
 members; replay its unchanged request identifier after a lost response. MCP review writes require an
 active claim-backed batch for ordinary per-listing work; uncoordinated batch issuance and direct
 review writes are not exposed. After explicitly triaging the interesting listings, use
-record_workspace_bulk_review to disposition a complete bounded workspace, workset, or selection
-snapshot without acquiring thousands of claims. It defaults to available, unreviewed listings,
+record_workspace_bulk_review to disposition a bounded workspace, workset, or selection snapshot.
+Supplying claim credentials restricts bulk writes to matching active claim members; omit
+both credentials only when intentionally reviewing the whole selection. Use
+worksets or snapshots for explicit member-bounded writes; active-claim intersections
+also bound the candidate set. These selections verify membership across full active ancestry
+without the whole-workspace 100-run limit. Unrestricted workspace writes keep that safety bound. Use
+revert_workspace_bulk_review with the bulk operation_identifier to restore prior review heads,
+optionally excluding listings to preserve. Reversion retains audit history and later reviews.
+It defaults to available, unreviewed listings,
 records each current projection revision server-side, and aborts rather than writing a partial scan.
-Exclude explicitly handled listing IDs when needed. Any active claim or intervening review among the
+Exclude explicitly handled listing IDs when needed. Another owner's active claim or intervening review among the
 selected listings aborts the entire mutation.
 Batches distinguish issued work from inspected work. Use
 get_review_workspace_activity to rediscover recent batches, reviews, worksets, snapshots, and active
@@ -548,9 +594,11 @@ evidence only when verified against the recorded revision; new reviews retain sc
 Use compact=true on acquire_review_batch for a bounded first summary page and the full claim.
 Continue with get_review_batch_page using batch.next_cursor; workspace_next_cursor is a separate
 short durable cursor for acquiring another batch. Treat it as opaque. Each summary carries only
-projection_revision.aggregate_sha256. Fetch the full component revision needed to record a review,
-along with descriptions, images, and seller details from that exact issued batch, with
-get_review_batch_item; its evidence_table contains exact evidence once, with evidence_reference keys
+projection_revision.aggregate_sha256. For a claimed batch, record_listing_reviews accepts this
+aggregate-only revision and resolves the component hashes from the stored batch. Use an active
+claim token or its owner identifier. Retrieve descriptions, images, seller details, and full
+component hashes from that exact issued batch with get_review_batch_item; its evidence_table
+contains exact evidence once, with evidence_reference keys
 at each evidence location. get_workspace_listing returns current evidence; its compact=true mode
 deduplicates seller profiles through a sellers map. Full stored batches remain
 available for drill-down. Page responses report response_bytes and has_more. MCP results also report
@@ -560,6 +608,9 @@ data is in structuredContent; text contains only a short notice for these respon
 distinguishes a single compact structured payload from a genuine text/image/mixed MCP result. The original operation
 already ran; do not repeat it. After retaining every fragment, acknowledge the final page's cursor
 with acknowledge=true for a small receipt. Retrieve unread pages before restarting this server.
+Unread response capacity can block new mutations; read-only tools remain available and unread
+pages stay retrievable. Compact acquisition always returns summary pages, with short durable
+workspace and travel continuation references instead of raw ancestry cursors.
 Preview analysis with preview_selection_analyses, then queue the unchanged intent with
 request_selection_analyses. The workspace supplies the exact refreshed search run and product guide;
 the selection may be the whole workspace, a claimed review batch, a workset, a frozen selection
@@ -672,6 +723,9 @@ async def _already_ready() -> None:
     return None
 
 
+_WORKSPACE_LISTING_PROGRESS_INTERVAL_SECONDS = 2.0
+
+
 def tool_definitions(
     application: ReviewApplication,
     *,
@@ -684,7 +738,7 @@ def tool_definitions(
     response_store = response_store or ToolResponseStore()
 
     async def get_travel_data_status(verify: bool = False) -> TravelDataStatus:
-        """Check local routing/geocoding readiness and build progress; verify=true hashes active data and may take time."""
+        """Read local readiness; verify=true queues exact selected-data verification and waits for the execution worker."""
         return await expected(lambda: application.get_travel_data_status(verify))
 
     async def list_travel_datasets(
@@ -702,7 +756,7 @@ def tool_definitions(
     async def activate_travel_dataset(
         provider: TravelDataProvider, dataset_identifier: str
     ) -> TravelDataStatus:
-        """Verify an installed dataset and atomically select it in private config; supports rollback without rebuilding."""
+        """Queue verification and activation of an exact installed dataset, then wait for the execution worker; never rebuilds."""
         return await expected(
             lambda: application.activate_travel_dataset(provider, dataset_identifier)
         )
@@ -848,10 +902,46 @@ def tool_definitions(
 
     async def list_workspace_listings(
         request: ListWorkspaceListingsRequest,
+        context: Context,
     ) -> WorkspaceListingPage:
-        """Page through compact workspace listings; use get_workspace_listing for details."""
+        """Browse a bounded workspace index with text/location filters and progress; follow next_cursor for partial pages and use get_workspace_listing for details."""
 
-        return await expected(lambda: application.list_workspace_listings(request))
+        started = anyio.current_time()
+        await context.report_progress(0, message="Scanning retained workspace listings")
+
+        async def heartbeat() -> None:
+            while True:
+                await anyio.sleep(_WORKSPACE_LISTING_PROGRESS_INTERVAL_SECONDS)
+                elapsed = anyio.current_time() - started
+                await context.report_progress(
+                    elapsed,
+                    message=f"Scanning retained workspace listings ({elapsed:.0f}s elapsed)",
+                )
+
+        page: WorkspaceListingPage | None = None
+        error: BaseException | None = None
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(heartbeat)
+            try:
+                page = await expected(lambda: application.list_workspace_listings(request))
+            except BaseException as caught:
+                # Preserve expected tool errors instead of wrapping them in a
+                # task-group exception alongside the heartbeat's cancellation.
+                error = caught
+            finally:
+                tasks.cancel_scope.cancel()
+        if error is not None:
+            raise error
+        assert page is not None
+        await context.report_progress(
+            anyio.current_time() - started,
+            message=(
+                f"Examined {page.examined_candidate_listing_count} candidate listings; "
+                f"returned {len(page.listings)}"
+                + ("; continue with next_cursor" if page.next_cursor is not None else "")
+            ),
+        )
+        return page
 
     async def get_workspace_listing(
         request: GetWorkspaceListingRequest,
@@ -1022,7 +1112,7 @@ def tool_definitions(
     async def record_listing_reviews(
         request: RecordClaimedListingReviewsRequest,
     ) -> RecordListingReviewsResult:
-        """Idempotently record inspected state through an active claimed review batch."""
+        """Record through an active claimed batch using its token or owner and full or aggregate-only projection hashes."""
 
         application_request = RecordListingReviewsRequest.model_validate(request.model_dump())
         return await expected(lambda: application.record_listing_reviews(application_request))
@@ -1030,16 +1120,32 @@ def tool_definitions(
     async def record_workspace_bulk_review(
         request: RecordWorkspaceBulkReviewRequest,
     ) -> RecordWorkspaceBulkReviewResult:
-        """Atomically review a bounded selection; defaults to available and unreviewed."""
+        """Review a bounded selection; claim credentials restrict writes to your active claim members."""
 
         return await expected(lambda: application.record_workspace_bulk_review(request))
 
+    async def revert_workspace_bulk_review(
+        request: RevertWorkspaceBulkReviewRequest,
+    ) -> RevertWorkspaceBulkReviewResult:
+        """Revert reviews from an exact bulk operation, optionally preserving excluded listings; retain history and later reviews. Idempotent by request_identifier."""
+        return await expected(lambda: application.revert_workspace_bulk_review(request))
+
     async def create_review_workset(
         request: CreateReviewWorksetRequest,
-    ) -> ReviewWorkset | ReviewWorksetConflict:
-        """Create a reusable static listing group; worksets may overlap."""
+        compact: bool = True,
+    ) -> ReviewWorksetSummary | ReviewWorkset | ReviewWorksetConflict:
+        """Create a workset with a compact membership-count receipt; compact=false returns IDs."""
 
-        return await expected(lambda: application.create_review_workset(request))
+        workset = await expected(lambda: application.create_review_workset(request))
+        if compact and isinstance(workset, ReviewWorkset):
+            return ReviewWorksetSummary(
+                record_identifier=workset.record_identifier,
+                workset_identifier=workset.workset_identifier,
+                name=workset.name,
+                version=workset.version,
+                member_count=len(workset.listing_identifiers),
+            )
+        return workset
 
     async def update_review_workset(
         request: UpdateReviewWorksetRequest,
@@ -1130,6 +1236,12 @@ def tool_definitions(
         """Queue only driving-distance/time refresh for one listing; retain an independent estimate record."""
 
         return await expected(lambda: application.request_listing_route_refresh(request))
+
+    async def request_workspace_route_refresh(
+        request: RequestWorkspaceRouteRefresh,
+    ) -> WorkspaceRouteRefreshResult:
+        """Queue routes for a bounded workspace or batch page; follow next_cursor with a new request ID. Skip current estimates by default; reviews and claims do not restrict routing."""
+        return await expected(lambda: application.request_workspace_route_refresh(request))
 
     async def get_listing_route_estimate(record_identifier: str) -> TravelEstimateRecord:
         """Read one immutable driving estimate, its frozen destination and origin identity."""
@@ -1575,6 +1687,13 @@ def tool_definitions(
             _IDEMPOTENT_LOCAL_MUTATION,
         ),
         ToolDefinition(
+            "revert_workspace_bulk_review",
+            ("carl", "review", "revert_workspace_bulk_review"),
+            revert_workspace_bulk_review,
+            revert_workspace_bulk_review.__doc__ or "",
+            _IDEMPOTENT_LOCAL_MUTATION,
+        ),
+        ToolDefinition(
             "create_review_workset",
             ("carl", "review", "create_workset"),
             create_review_workset,
@@ -1708,11 +1827,18 @@ def tool_definitions(
             _IDEMPOTENT_OPEN_WORLD_MUTATION,
         ),
         ToolDefinition(
+            "request_workspace_route_refresh",
+            ("carl", "travel", "request_workspace_route_refresh"),
+            request_workspace_route_refresh,
+            request_workspace_route_refresh.__doc__ or "",
+            _IDEMPOTENT_OPEN_WORLD_MUTATION,
+        ),
+        ToolDefinition(
             "get_travel_data_status",
             ("carl", "travel", "get_travel_data_status"),
             get_travel_data_status,
             get_travel_data_status.__doc__ or "",
-            _READ_ONLY,
+            _IDEMPOTENT_LOCAL_MUTATION,
         ),
         ToolDefinition(
             "list_travel_datasets",
@@ -1916,7 +2042,6 @@ class _DatabaseReadiness:
 
     async def prepare(self, database: Database) -> None:
         try:
-            await database.migrate()
             await database.validate_schema()
         except Exception as error:
             if self._shutting_down:
@@ -1925,6 +2050,13 @@ class _DatabaseReadiness:
             self._failure_message = await report_mcp_failure(
                 error, log_path=self._error_log_path, stage="database_preparation"
             )
+            if isinstance(error, RuntimeError) and str(error).startswith(
+                "Unsupported database schema metadata:"
+            ):
+                self._failure_message = (
+                    "The execution worker must upgrade this database schema. "
+                    f"Start `carl work --database {database.path}`, then restart Carl MCP."
+                )
         finally:
             self._ready.set()
 

@@ -3,7 +3,6 @@
 # Bounded fake phases replace provider work, while ownership/admission stay real.
 # pyright: reportPrivateUsage=false
 
-from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import time_ns
@@ -15,14 +14,12 @@ import httpx
 import pytest
 
 from carl import work_runtime
-from carl._tests.test_dataset_setup_stages import _Engine
-from carl._tests.test_stage_execution import _COMPONENT
+from carl._tests.test_dataset_setup_logical import _Engine as _LogicalEngine
 from carl._tests.test_worker import _provenance
-from carl.core.ebay_items import COLLECT_EBAY_ITEM_WORK_KIND
+from carl.core.dataset_setup import DatasetSetupState
+from carl.core.ebay_items import COLLECT_EBAY_DESCRIPTION_WORK_KIND, COLLECT_EBAY_ITEM_WORK_KIND
 from carl.core.facebook_images import COLLECT_IMAGE_WORK_KIND, COLLECT_IMAGE_WORK_SCHEMA_VERSION
 from carl.core.fair_scheduling import (
-    FairDispatchCursor,
-    FairDispatchPage,
     SchedulingContext,
     SchedulingServiceClass,
 )
@@ -33,21 +30,24 @@ from carl.core.travel_data import TravelDataSetupRequest, travel_data_work
 from carl.core.work import (
     SchedulingScope,
     SchedulingScopeKind,
-    WorkCapability,
     WorkDefinition,
     WorkRequester,
 )
-from carl.core.work_dispatch import DispatchCandidate
 from carl.core.worker import CompletedWork
 from carl.ebay_item_workers import EbayItemWorkerDependencies
 from carl.ebay_session_stages import EbaySessionStageDependencies
 from carl.facebook_session_stages import FacebookSessionStageDependencies
 from carl.facebook_stateless_stages import FacebookStatelessStageDependencies
 from carl.io.dataset_setup import DatasetSetupEngine
+from carl.io.dataset_workflow_owner import DatasetWorkflowOwner
+from carl.io.execution_owner import ExecutionOwnerBusy
+from carl.io.local_resources import current_local_execution
+from carl.io.logical_phase import current_logical_phase
+from carl.io.logical_runner import LogicalRunner
+from carl.io.logical_runtime import LogicalRuntime
 from carl.io.paths import CarlDirectories
 from carl.io.sqlite import Database
 from carl.io.stage_workers import StageHandlerRegistry, TypedStageHandler
-from carl.io.stages import StageManager, stage_manager
 from carl.io.travel_data import TravelDataManager
 from carl.session_stages import build_session_stage_registry
 from carl.stateless_stages import build_stateless_stage_registry
@@ -96,8 +96,13 @@ class _Harness:
     gates: dict[str, anyio.Event] = field(default_factory=dict)
     entered: dict[str, anyio.Event] = field(default_factory=dict)
     pause_after: int | None = None
+    maximum_running: int | None = None
     paused: anyio.Event = field(default_factory=anyio.Event)
     resume: anyio.Event = field(default_factory=anyio.Event)
+    runtimes: list[LogicalRuntime] = field(default_factory=list)
+    admitted: list[tuple[str, SchedulingContext, tuple[ResourceRequest, ...]]] = field(
+        default_factory=list
+    )
 
     def initial(self, work: WorkDefinition, identifier: str, operation: str) -> StageDefinition:
         assert isinstance(work.payload, dict)
@@ -115,6 +120,15 @@ class _Harness:
 
     async def phase(self, payload: _Phase, context: StageAttemptContext) -> CompletedWork:
         assert payload.work_identifier == context.work_item_identifier
+        logical, allocation = current_logical_phase(), current_local_execution()
+        assert logical is not None and allocation is not None
+        self.admitted.append(
+            (
+                payload.work_identifier,
+                cast(LogicalRunner, logical.runner).scheduling,
+                allocation.requests,
+            )
+        )
         self.order.append(payload.work_identifier)
         event = self.entered.get(payload.work_identifier)
         if event is not None:
@@ -137,11 +151,16 @@ class _Harness:
                     replace(
                         adapter,
                         initial_stage=self.initial,
-                        initial_resources=(ResourceRequest(name="cpu"),),
+                        initial_resources=(
+                            ResourceRequest(
+                                name="http"
+                                if adapter.capability.kind == COLLECT_EBAY_DESCRIPTION_WORK_KIND
+                                else "cpu"
+                            ),
+                        ),
                     )
-                    if adapter.capability.kind == COLLECT_IMAGE_WORK_KIND
-                    and adapter.capability.payload_schema_version
-                    == COLLECT_IMAGE_WORK_SCHEMA_VERSION
+                    if adapter.capability.kind
+                    in (COLLECT_IMAGE_WORK_KIND, COLLECT_EBAY_DESCRIPTION_WORK_KIND)
                     else adapter
                     for adapter in original.adapters
                 ),
@@ -151,18 +170,21 @@ class _Harness:
         async def provenance(_root: Path) -> CodeProvenance:
             return _provenance()
 
-        def manager(database: Database) -> StageManager:
-            return replace(
-                stage_manager(database),
-                utc_now_ns=self.clock,
-                lease_duration_ns=300_000_000_000,
-                renewal_interval_ns=20_000_000,
-            )
-
         monkeypatch.setattr(work_runtime, "build_stateless_stage_registry", build)
         monkeypatch.setattr(work_runtime, "collect_code_provenance_async", provenance)
-        monkeypatch.setattr(work_runtime, "stage_manager", manager)
         monkeypatch.setattr(work_runtime, "time_ns", self.clock)
+        reconcile = LogicalRuntime._reconcile
+
+        async def observe(runtime: LogicalRuntime) -> None:
+            if not self.runtimes or self.runtimes[-1] is not runtime:
+                # Serial fairness assertions need a callback bound now that
+                # production CPU phases are intentionally unmetered.
+                if self.maximum_running is not None:
+                    runtime.scheduler.maximum_running = self.maximum_running
+                self.runtimes.append(runtime)
+            await reconcile(runtime)
+
+        monkeypatch.setattr(LogicalRuntime, "_reconcile", observe)
         monkeypatch.setattr(
             work_runtime,
             "user_directories",
@@ -187,6 +209,8 @@ class _Harness:
         register: bool = False,
         kind: tuple[str, ...] = COLLECT_IMAGE_WORK_KIND,
     ) -> WorkDefinition:
+        if resource == "http" and kind == COLLECT_IMAGE_WORK_KIND:
+            kind = COLLECT_EBAY_DESCRIPTION_WORK_KIND
         schema = COLLECT_IMAGE_WORK_SCHEMA_VERSION if kind == COLLECT_IMAGE_WORK_KIND else 1
         definition = WorkDefinition(
             identifier=identifier,
@@ -215,11 +239,8 @@ class _Harness:
         )
         assert result.created
         self.owners[identifier] = scheduling
-        if register:
-            await database.register_stage(
-                self.initial(definition, f"stage-{identifier}", f"operation-{identifier}"),
-                created_at_utc_ns=self.clock(),
-            )
+        # Compatibility flag for shared fixtures; the single owner creates no legacy stages.
+        _ = register
         return definition
 
 
@@ -231,18 +252,18 @@ async def _wait_count(harness: _Harness, count: int) -> None:
 
 async def _class_failure_state(database: Database, harness: _Harness) -> dict[str, object]:
     result: dict[str, object] = {"order": list(harness.order)}
-    async with database._connections.reader() as connection:
-        for table in ("fair_admissions", "fair_lanes", "fair_offers", "fair_ready"):
-            result[table] = await (
-                await connection.execute(f"SELECT * FROM {table} LIMIT 40")
-            ).fetchall()
+    if harness.runtimes:
+        scheduler = harness.runtimes[-1].scheduler
+        result["occupied"] = scheduler.occupied
+        result["ready"] = [task.identifier for task in scheduler.ready_tasks]
+    _ = database
     return result
 
 
 async def test_late_workspace_progress_is_independent_of_ten_thousand_old_children(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    harness = _Harness()
+    harness = _Harness(maximum_running=1)
     harness.install(monkeypatch, tmp_path)
     async with Database.managed(
         tmp_path / "carl.sqlite3", initialize=True, resource_capacities={"cpu": 1}
@@ -281,10 +302,18 @@ async def test_late_workspace_progress_is_independent_of_ten_thousand_old_childr
         release = harness.gates["A-00000"] = anyio.Event()
         late = harness.entered["B-late"] = anyio.Event()
         harness.gates["B-late"] = anyio.Event()
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
                 await first.wait()
                 _ = await harness.enqueue(database, "B-late", _context("workspace-B", "root-B"))
+                # CPU releases do not invalidate intake when CPU is unmetered.
+                # Establish the late workspace's bounded discovery separately
+                # before checking the next observed fair dispatch turns.
+                while not any(
+                    task.identifier == "B-late"
+                    for task in harness.runtimes[-1].scheduler.ready_tasks
+                ):
+                    await anyio.sleep(0.01)
                 release.set()
                 await late.wait()
             # One old child may already have an equally recent root turn. A
@@ -296,7 +325,7 @@ async def test_late_workspace_progress_is_independent_of_ten_thousand_old_childr
 async def test_sustained_interactive_load_preserves_background_turn_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    harness = _Harness(pause_after=8)
+    harness = _Harness(pause_after=8, maximum_running=1)
     harness.install(monkeypatch, tmp_path)
     async with Database.managed(
         tmp_path / "carl.sqlite3", initialize=True, resource_capacities={"cpu": 1}
@@ -311,7 +340,7 @@ async def test_sustained_interactive_load_preserves_background_turn_bound(
             _ = await harness.enqueue(
                 database, f"background-{index:02}", _context("background", "background-root")
             )
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
                 await harness.paused.wait()
             classes = [harness.owners[identifier].service_class for identifier in harness.order]
@@ -327,10 +356,10 @@ async def test_sustained_interactive_load_preserves_background_turn_bound(
             ), await _class_failure_state(database, harness)
 
 
-async def test_stale_interactive_page_cannot_override_a_committed_background_turn(
+async def test_second_execution_pool_is_rejected_while_single_owner_preserves_background_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    harness = _Harness(pause_after=1)
+    harness = _Harness(pause_after=4, maximum_running=1)
     harness.install(monkeypatch, tmp_path)
     async with Database.managed(
         tmp_path / "carl.sqlite3", initialize=True, resource_capacities={"cpu": 1}
@@ -338,85 +367,29 @@ async def test_stale_interactive_page_cannot_override_a_committed_background_tur
         interactive = _context(
             "interactive", "interactive-root", SchedulingServiceClass.INTERACTIVE
         )
-        for identifier in ("warm-0", "warm-1", "competing", "interactive-runtime"):
-            _ = await harness.enqueue(database, identifier, interactive, register=True)
+        for identifier in ("interactive-0", "interactive-1", "interactive-2", "interactive-3"):
+            _ = await harness.enqueue(database, identifier, interactive)
         _ = await harness.enqueue(
-            database, "background-runtime", _context("background", "background-root"), register=True
+            database, "background-runtime", _context("background", "background-root")
         )
-        manager = stage_manager(database)
-        await database.enable_fair_scheduling(manager.resources.scope, harness.clock())
-
-        async def competing_turn(identifier: str) -> None:
-            async with manager.admit(
-                f"stage-{identifier}", component=_COMPONENT, provenance=_provenance(), invocation={}
-            ) as admission:
-                assert admission.execution is not None
-                await admission.execution.apply(CompletedWork(result={"completed": identifier}))
-
-        await competing_turn("warm-0")
-        await competing_turn("warm-1")
-        captured, changed = anyio.Event(), anyio.Event()
-        original = database.fair_dispatch_candidates
-
-        async def stale_page(
-            *,
-            scope: str,
-            supported_capabilities: Sequence[WorkCapability],
-            now_utc_ns: int,
-            limit: int,
-            after: FairDispatchCursor | None = None,
-            eligible_identifiers: Sequence[str] | None = None,
-            excluded_identifiers: Sequence[str] = (),
-        ) -> FairDispatchPage[DispatchCandidate]:
-            page = await original(
-                scope=scope,
-                supported_capabilities=supported_capabilities,
-                now_utc_ns=now_utc_ns,
-                limit=limit,
-                after=after,
-                eligible_identifiers=eligible_identifiers,
-                excluded_identifiers=excluded_identifiers,
-            )
-            if not captured.is_set():
-                assert page.items[0].work_item_identifier == "interactive-runtime"
-                assert {item.work_item_identifier for item in page.items} == {
-                    "interactive-runtime",
-                    "background-runtime",
-                }
-                captured.set()
-                await changed.wait()
-            return page
-
-        monkeypatch.setattr(database, "fair_dispatch_candidates", stale_page)
-        async with work_runtime.managed_worker_pool(
-            database,
-            tmp_path,
-            worker_count=1,
-            eligible_identifiers=("interactive-runtime", "background-runtime"),
-        ):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
-                await captured.wait()
-                # Another runtime/process may commit a legitimate third
-                # interactive turn after this runtime's discovery snapshot.
-                await competing_turn("competing")
-                changed.set()
                 await harness.paused.wait()
-            assert harness.order == ["background-runtime"], await _class_failure_state(
-                database, harness
-            )
-            admissions = await database.fair_admissions(manager.resources.scope, limit=10)
-            assert (
-                sorted(admissions, key=lambda admission: admission.sequence)[
-                    3
-                ].scheduling.service_class
-                == SchedulingServiceClass.BACKGROUND
-            )
+            with pytest.raises(ExecutionOwnerBusy):
+                async with work_runtime.managed_worker_pool(database, tmp_path):
+                    raise AssertionError("A second pool entered the same manager")
+            async with Database.managed(database.path) as requester:
+                with pytest.raises(ExecutionOwnerBusy):
+                    async with work_runtime.managed_worker_pool(requester, tmp_path):
+                        raise AssertionError("A second database manager started execution")
+            assert harness.order[:3] == ["interactive-0", "interactive-1", "interactive-2"]
+            assert harness.order[3] == "background-runtime"
 
 
 async def test_workspace_and_root_round_robin_then_spare_turns_are_borrowed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    harness = _Harness(pause_after=8)
+    harness = _Harness(pause_after=8, maximum_running=1)
     harness.install(monkeypatch, tmp_path)
     async with Database.managed(
         tmp_path / "carl.sqlite3", initialize=True, resource_capacities={"cpu": 1}
@@ -428,7 +401,7 @@ async def test_workspace_and_root_round_robin_then_spare_turns_are_borrowed(
                 )
         for child in range(4):
             _ = await harness.enqueue(database, f"B-{child}", _context("workspace-B", "B-root"))
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
                 await harness.paused.wait()
             first = [harness.owners[identifier] for identifier in harness.order]
@@ -450,7 +423,7 @@ async def test_workspace_and_root_round_robin_then_spare_turns_are_borrowed(
 async def test_aged_low_priority_work_precedes_unaged_high_priority_in_same_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    harness = _Harness(pause_after=1)
+    harness = _Harness(pause_after=1, maximum_running=1)
     harness.install(monkeypatch, tmp_path)
     async with Database.managed(
         tmp_path / "carl.sqlite3", initialize=True, resource_capacities={"cpu": 1}
@@ -459,7 +432,7 @@ async def test_aged_low_priority_work_precedes_unaged_high_priority_in_same_root
         _ = await harness.enqueue(database, "old-low", owner, priority=-100, register=True)
         harness.clock.advance(31)
         _ = await harness.enqueue(database, "new-high", owner, priority=10**9)
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
                 await harness.paused.wait()
             assert harness.order == ["old-low"]
@@ -468,7 +441,7 @@ async def test_aged_low_priority_work_precedes_unaged_high_priority_in_same_root
 async def test_shared_child_keeps_one_turn_and_first_owner_through_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    harness = _Harness(pause_after=2)
+    harness = _Harness(pause_after=2, maximum_running=1)
     harness.install(monkeypatch, tmp_path)
     async with Database.managed(
         tmp_path / "carl.sqlite3", initialize=True, resource_capacities={"cpu": 1}
@@ -493,7 +466,7 @@ async def test_shared_child_keeps_one_turn_and_first_owner_through_cancellation(
         _ = await harness.enqueue(database, "other", _context("workspace-C", "other"))
         entered = harness.entered["shared"] = anyio.Event()
         harness.gates["shared"] = anyio.Event()
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
                 await entered.wait()
                 _ = await database.cancel_work(
@@ -506,13 +479,10 @@ async def test_shared_child_keeps_one_turn_and_first_owner_through_cancellation(
             assert sorted(harness.order) == ["other", "shared"]
             cancelled = await database.work("shared")
             assert cancelled["state"] == "cancelled"
-            assert cancelled["result"] is None
-            admissions = await database.fair_admissions(
-                scope=stage_manager(database).resources.scope, limit=10
-            )
-            shared = [entry for entry in admissions if entry.work_item_identifier == "shared"]
+            shared = [entry for entry in harness.admitted if entry[0] == "shared"]
             assert len(shared) == 1
-            assert shared[0].scheduling == first
+            assert shared[0][1] == first
+            assert await database.work_scheduling("shared") == first
 
 
 async def test_resident_actor_claim_and_phase_use_the_canonical_shared_scope(
@@ -533,7 +503,9 @@ async def test_resident_actor_claim_and_phase_use_the_canonical_shared_scope(
 
         return StageHandlerRegistry(
             tuple(
-                replace(adapter, initial_stage=initial)
+                replace(
+                    adapter, initial_stage=initial, initial_resources=(ResourceRequest(name="cpu"),)
+                )
                 if adapter.capability.kind == COLLECT_EBAY_ITEM_WORK_KIND
                 else adapter
                 for adapter in original.adapters
@@ -547,17 +519,34 @@ async def test_resident_actor_claim_and_phase_use_the_canonical_shared_scope(
     ) as database:
         owner = _context("workspace", "resident-owner", SchedulingServiceClass.INTERACTIVE)
         _ = await harness.enqueue(database, "resident", owner, kind=COLLECT_EBAY_ITEM_WORK_KIND)
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
                 await harness.paused.wait()
-            admissions = await database.fair_admissions(
-                scope=stage_manager(database).resources.scope, limit=10
-            )
-            assert len(admissions) == 2
-            assert {entry.lane.value for entry in admissions} == {"resident", "cpu"}
-            assert all(entry.scheduling == owner for entry in admissions)
-            occupancy = await database.resource_occupancy(stage_manager(database).resources.scope)
+            runtime = harness.runtimes[-1]
+            assert runtime.residents.owns("resident") and runtime.residents.active_count == 1
+            assert harness.admitted == [("resident", owner, (ResourceRequest(name="cpu"),))]
+            occupancy = runtime.scheduler.occupied
             assert occupancy["cpu"] == 1 and occupancy["resident_sessions"] == 1
+
+
+class _CompetitionEngine(_LogicalEngine):
+    def __init__(self, directories: CarlDirectories, transport: httpx.AsyncBaseTransport):
+        super().__init__(directories, transport=transport)
+        self.verify_started, self.verify_release = anyio.Event(), anyio.Event()
+        self.turns: list[tuple[str, SchedulingContext, tuple[ResourceRequest, ...]]] = []
+
+    async def step(
+        self, owner: DatasetWorkflowOwner, state: DatasetSetupState
+    ) -> DatasetSetupState:
+        logical, allocation = current_logical_phase(), current_local_execution()
+        assert logical is not None and allocation is not None
+        self.turns.append(
+            (state.phase, cast(LogicalRunner, logical.runner).scheduling, allocation.requests)
+        )
+        if state.phase == "capture_verify":
+            self.verify_started.set()
+            await self.verify_release.wait()
+        return await super().step(owner, state)
 
 
 async def test_owned_dataset_http_and_cpu_claims_share_runtime_fairness(
@@ -582,8 +571,7 @@ async def test_owned_dataset_http_and_cpu_claims_share_runtime_fairness(
             calls += 1
             return httpx.Response(200, content=b"fixture source data")
 
-        engine = _Engine(database, directories, httpx.MockTransport(wire))
-        engine.verify_release = anyio.Event()
+        engine = _CompetitionEngine(directories, httpx.MockTransport(wire))
 
         def injected_engine(
             _directories: CarlDirectories, *, manager: TravelDataManager
@@ -610,17 +598,23 @@ async def test_owned_dataset_http_and_cpu_claims_share_runtime_fairness(
             event_identifier=str(uuid4()),
             enqueued_at_utc_ns=harness.clock(),
         )
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(15):
                 await engine.verify_started.wait()
             assert calls == 1
-            admissions = await database.fair_admissions(
-                scope=stage_manager(database).resources.scope, limit=20
+            assert {request.name for _, _, resources in engine.turns for request in resources} >= {
+                "http",
+                "cpu",
+            }
+            assert all(scheduling == owner for _, scheduling, _ in engine.turns)
+            runtime = harness.runtimes[-1]
+            assert runtime.scheduler.occupied["cpu"] == 1
+            other = harness.entered["ordinary-http"] = anyio.Event()
+            await harness.enqueue(
+                database, "ordinary-http", _context("other", "other"), resource="http"
             )
-            assert {entry.lane.value for entry in admissions} >= {"http", "cpu"}
-            assert all(entry.scheduling == owner for entry in admissions)
-            assert all(entry.work_item_identifier == work.identifier for entry in admissions)
-            assert len({entry.token for entry in admissions}) == len(admissions)
+            with anyio.fail_after(15):
+                await other.wait()
             engine.verify_release.set()
             with anyio.fail_after(15):
                 while (await database.work(work.identifier))["state"] != "completed":

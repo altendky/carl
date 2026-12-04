@@ -68,6 +68,7 @@ async def retry_refresh_finalization(
             "collecting_items",
             "extracting_items",
             "items_complete",
+            "queueing_routes",
             "collecting_images",
         }
         if marketplace == "facebook":

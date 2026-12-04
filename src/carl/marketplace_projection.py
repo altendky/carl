@@ -32,21 +32,34 @@ from carl.core.composed_projection import (
     ProjectionEvidence,
     ProjectionGalleryImageDescriptor,
     ProjectionSourceKind,
+    SearchAncestrySelection,
     SearchComparisonCoverage,
     SearchMembershipProjection,
     StatusObservationCandidate,
+    compose_search_membership,
     composed_listing_matches_filters,
     projection_revision,
     select_status,
     status_candidate_from_item_observation,
+    travel_filter_estimate_exclusion,
+    travel_filter_refresh_hint,
     truncate_composed_gallery,
 )
 from carl.core.ebay_price import ebay_price_value
 from carl.core.json import decode_json, encode_json
+from carl.core.marketplace_search import Marketplace
 from carl.core.models import JsonValue
 from carl.core.review import AnalysisDescriptor, CandidateAvailability, CandidateSource
 from carl.core.review_workspace import ReviewWorkspace
+from carl.core.travel import TravelFilters
+from carl.core.workspace_price_scope import workspace_price_eligibility
+from carl.io.selected_workspace_scope import (
+    expand_workspace_run_ancestry,
+    partition_workspace_runs,
+    selected_facebook_memberships,
+)
 from carl.io.sqlite import Database, _analysis_descriptor
+from carl.io.workspace_listing_scan import listing_parent_runs
 
 if TYPE_CHECKING:
     from carl.review import ReviewApplication
@@ -453,6 +466,8 @@ async def _ebay_bulk_evidence(
     *,
     boundary: int,
     as_of: int,
+    summary_only: bool = False,
+    include_analysis: bool = True,
 ) -> dict[str, _EbayProjectionEvidence]:
     """Read one bounded item chunk without a query for each listing or gallery image."""
     item_json = encode_json(list(items))
@@ -489,7 +504,11 @@ async def _ebay_bulk_evidence(
     observations = await histories("listing_observation")
     cards = await histories("search_listing_occurrence")
     sold_cards = await histories("search_listing_occurrence", sold=True)
-    scoped_cards = await histories("search_listing_occurrence", scoped=True) if runs else ()
+    scoped_cards = (
+        await histories("search_listing_occurrence", scoped=True)
+        if runs and not summary_only
+        else ()
+    )
 
     def by_item(records: tuple[_Record, ...]) -> dict[str, tuple[_Record, ...]]:
         grouped: dict[str, list[_Record]] = {}
@@ -582,9 +601,9 @@ async def _ebay_bulk_evidence(
                 grouped.setdefault(item, []).append(record)
         return {item: tuple(values) for item, values in grouped.items()}
 
-    references = await followups("gallery_image_reference", 5100)
-    image_results = await followups("image_result", 5100)
-    descriptions = await followups("description_result", 101)
+    references = {} if summary_only else await followups("gallery_image_reference", 5100)
+    image_results = {} if summary_only else await followups("image_result", 5100)
+    descriptions = {} if summary_only else await followups("description_result", 101)
     all_analyses = (
         await _analyses(
             database,
@@ -593,7 +612,7 @@ async def _ebay_bulk_evidence(
             as_of=as_of,
             maximum_results=10_000 * len(items) + 1,
         )
-        if observations
+        if observations and include_analysis
         else ()
     )
     item_by_observation = {
@@ -647,6 +666,7 @@ async def _ebay_projection(
     boundary: int,
     as_of: int,
     prefetched: _EbayProjectionEvidence | None = None,
+    summary_only: bool = False,
 ) -> ComposedListingProjection:
     item = request.listing_identifier.removeprefix("ebay:")
     observations = (
@@ -805,7 +825,7 @@ async def _ebay_projection(
 
     description = scalar("description")
     gallery = None
-    if detail:
+    if detail and not summary_only:
         acquisition = detail.value.get("acquisition_record_identifier")
         equivalent = tuple(
             record
@@ -949,6 +969,8 @@ async def _ebay_projection(
     analyses = (
         prefetched.analyses
         if prefetched is not None
+        else ()
+        if summary_only
         else await _analyses(database, observations, boundary=boundary, as_of=as_of)
     )
     analyses = tuple(
@@ -984,7 +1006,7 @@ async def _ebay_projection(
             parameters=(item, encode_json(list(runs))),
             limit=101,
         )
-        if runs
+        if runs and not summary_only
         else ()
     )
     membership = None
@@ -1187,25 +1209,6 @@ async def marketplace_bulk_review_projections(
     selected_listing_identifiers: tuple[str, ...] | None = None,
 ) -> tuple[int, int, tuple[ComposedListingProjection, ...]]:
     """Compose a bulk review once, at one evidence boundary, in bounded source batches."""
-    database = application.database
-    as_of = await database.current_completion_boundary()
-    boundary = await _boundary(database)
-    expanded = await expand_search_runs(
-        database,
-        application._workspace_current_search_runs(workspace),
-        as_of_completion_sequence=as_of,
-        maximum_object_rowid=boundary,
-        maximum_runs=101,
-    )
-    if len(expanded) > 100:
-        raise ValueError("Workspace candidate/ancestry limit reached; no mutation performed")
-    facebook_runs: list[str] = []
-    ebay_runs: list[str] = []
-    for run in expanded:
-        kind, _, _ = await database.get_record(run)
-        (ebay_runs if kind == ("carl", "ebay", "search_run") else facebook_runs).append(run)
-    if not expanded:
-        raise ValueError("Search scope has no completed runs")
     selected = (
         None
         if selected_listing_identifiers is None
@@ -1213,6 +1216,29 @@ async def marketplace_bulk_review_projections(
     )
     if selected is not None and len(selected) > maximum_candidate_listings_examined:
         raise ValueError("Bulk review selection exceeds the candidate limit")
+    database = application.database
+    as_of = await database.current_completion_boundary()
+    if selected == ():
+        return as_of, 0, ()
+    boundary = await _boundary(database)
+    roots = application._workspace_current_search_runs(workspace)
+    expanded = (
+        await expand_search_runs(
+            database,
+            roots,
+            as_of_completion_sequence=as_of,
+            maximum_object_rowid=boundary,
+            maximum_runs=101,
+        )
+        if selected is None
+        else await expand_workspace_run_ancestry(database, roots, as_of=as_of, boundary=boundary)
+    )
+    if selected is None and len(expanded) > 100:
+        raise ValueError("Workspace candidate/ancestry limit reached; no mutation performed")
+    facebook_sources, ebay_runs = await partition_workspace_runs(database, expanded)
+    facebook_runs = tuple(identifier for identifier, _ in facebook_sources)
+    if not expanded:
+        raise ValueError("Search scope has no completed runs")
     if selected is None:
         cards = (
             await _records(
@@ -1221,7 +1247,7 @@ async def marketplace_bulk_review_projections(
                 boundary=boundary,
                 as_of=as_of,
                 where="json_extract(record.value_json, '$.search_run_record_identifier') IN (SELECT value FROM json_each(?))",
-                parameters=(encode_json(ebay_runs),),
+                parameters=(encode_json(list(ebay_runs)),),
                 limit=100_001,
             )
             if ebay_runs
@@ -1251,6 +1277,17 @@ async def marketplace_bulk_review_projections(
     facebook_projections: tuple[ComposedListingProjection, ...] = ()
     facebook_examined = 0
     if facebook_runs:
+        precomputed_memberships = (
+            None
+            if facebook_identifiers is None
+            else await selected_facebook_memberships(
+                database,
+                tuple(root for root in roots if root in facebook_runs),
+                facebook_sources,
+                facebook_identifiers,
+                as_of=as_of,
+            )
+        )
         (
             _,
             facebook_examined,
@@ -1261,9 +1298,10 @@ async def marketplace_bulk_review_projections(
             as_of=as_of,
             maximum_candidate_listings_examined=facebook_limit,
             selected_listing_identifiers=facebook_identifiers,
-            # The global expanded-scope limit above already fences ancestry. Reusing
-            # expanded Facebook roots must preserve the legacy adapter's truncation metadata.
+            # Unrestricted scans are fenced by the global ancestry limit above.
+            # Explicit selections instead supply membership from the full active scope.
             require_complete_ancestry=False,
+            precomputed_memberships=precomputed_memberships,
         )
     projections = list(facebook_projections)
     for start in range(0, len(ebay_identifiers), 100):
@@ -1310,15 +1348,18 @@ async def list_marketplace_composed_search(
     # Batch scans shrink page size as slots fill; it is not part of the search scope.
     travel_enabled = request.include_travel or request.filters.travel.active
     origin_identity = await application._travel_origin_identity(enabled=travel_enabled)
+    excluded_scope_fields = {"cursor", "page_size", "maximum_travel_refresh_listings"}
+    if request.workspace_price_scope is None:
+        excluded_scope_fields.add("workspace_price_scope")
     scope = hashlib.sha256(
-        (request.model_dump_json(exclude={"cursor", "page_size"}) + str(origin_identity)).encode()
+        (request.model_dump_json(exclude=excluded_scope_fields) + str(origin_identity)).encode()
     ).hexdigest()
     cursor: dict[str, JsonValue] = {}
     if request.cursor:
         try:
             # Preserve already-issued cursors when resumed at their original page size.
             legacy_scope = hashlib.sha256(
-                request.model_dump_json(exclude={"cursor"}).encode()
+                request.model_dump_json(exclude=excluded_scope_fields - {"page_size"}).encode()
             ).hexdigest()
             value = decode_json(
                 base64.b64decode(
@@ -1355,15 +1396,37 @@ async def list_marketplace_composed_search(
     boundary = int(cursor["boundary"]) if cursor else await _boundary(database)
     if as_of > await database.current_completion_boundary() or boundary > await _boundary(database):
         raise ValueError("Marketplace cursor boundary is beyond retained evidence")
-    expanded = await expand_search_runs(
-        database,
-        (
-            request.search_run_record_identifier,
-            *request.additional_search_run_record_identifiers,
-        ),
-        as_of_completion_sequence=as_of,
-        maximum_runs=request.maximum_ancestry_runs + 1,
-        maximum_object_rowid=boundary,
+    scope_parents: dict[str, str] | None = None
+
+    async def expanded_runs(roots: tuple[str, ...], maximum_runs: int) -> tuple[str, ...]:
+        nonlocal scope_parents
+        try:
+            await partition_workspace_runs(database, roots)
+        except ValueError:
+            # Search-group expansion includes enabled execution selection. Keep
+            # that policy in the general adapter rather than treating groups as runs.
+            return await expand_search_runs(
+                database,
+                roots,
+                as_of_completion_sequence=as_of,
+                maximum_runs=maximum_runs,
+                maximum_object_rowid=boundary,
+            )
+        if scope_parents is None:
+            scope_parents = await listing_parent_runs(database, as_of=as_of, boundary=boundary)
+        return (
+            await expand_workspace_run_ancestry(
+                database,
+                roots,
+                as_of=as_of,
+                boundary=boundary,
+                parents=scope_parents,
+            )
+        )[:maximum_runs]
+
+    expanded = await expanded_runs(
+        (request.search_run_record_identifier, *request.additional_search_run_record_identifiers),
+        request.maximum_ancestry_runs + 1,
     )
     ancestry_truncated = len(expanded) > request.maximum_ancestry_runs
     runs = expanded[: request.maximum_ancestry_runs]
@@ -1371,13 +1434,11 @@ async def list_marketplace_composed_search(
         raise ValueError("Marketplace cursor run scope is inconsistent with its source")
     if not runs:
         raise ValueError("Search scope has no completed runs")
-    facebook_runs = tuple(
-        [r for r in runs if (await database.get_record(r))[0] == ("carl", "facebook", "search_run")]
-    )
-    ebay_runs = tuple(
-        [r for r in runs if (await database.get_record(r))[0] == ("carl", "ebay", "search_run")]
-    )
+    facebook_sources, ebay_runs = await partition_workspace_runs(database, runs)
+    facebook_runs = tuple(identifier for identifier, _ in facebook_sources)
     positions: dict[str, int] = {}
+    facebook_price_runs: tuple[tuple[str, str], ...] = ()
+    projection_ancestry: SearchAncestrySelection | None = None
     if facebook_runs:
         ancestry = await application._projection_search_scope(
             facebook_runs[0],
@@ -1385,8 +1446,13 @@ async def list_marketplace_composed_search(
             as_of_completion_sequence=as_of,
             maximum_runs=request.maximum_ancestry_runs,
         )
+        facebook_price_runs = tuple(
+            (r.record_identifier, r.internal_search_run_identifier) for r in ancestry.runs
+        )
+        if request.maximum_ancestry_runs == 100:
+            projection_ancestry = ancestry
         memberships = await database.facebook_projection_membership_candidates(
-            tuple((r.record_identifier, r.internal_search_run_identifier) for r in ancestry.runs),
+            facebook_price_runs,
             as_of_completion_sequence=as_of,
             maximum_listings=request.maximum_candidate_listings_examined + 1,
             after_position=(cast(int, cursor["after_sequence"]), str(cursor["after"]))
@@ -1423,8 +1489,126 @@ async def list_marketplace_composed_search(
         ]
     selected: list[ComposedListingProjection] = []
     examined = 0
+    travel_estimate_missing_count = 0
+    travel_estimate_unavailable_count = 0
+    travel_refresh_listing_identifiers: list[str] = []
+    travel_refresh_after: str | None = None
+    nontravel_filters = request.filters.model_copy(update={"travel": TravelFilters()})
+
+    def diagnose_travel(projection: ComposedListingProjection, *, present: bool) -> None:
+        nonlocal \
+            travel_estimate_missing_count, \
+            travel_estimate_unavailable_count, \
+            travel_refresh_after
+        if not request.filters.travel.active or request.filters.travel.include_unknown:
+            return
+        if not composed_listing_matches_filters(
+            projection, nontravel_filters, matching_analysis_present=present
+        ):
+            return
+        excluded_route = travel_filter_estimate_exclusion(
+            projection.route_estimate, request.filters.travel
+        )
+        travel_estimate_missing_count += excluded_route == "missing"
+        travel_estimate_unavailable_count += excluded_route == "unavailable"
+        if (
+            excluded_route == "missing"
+            and len(travel_refresh_listing_identifiers) < request.maximum_travel_refresh_listings
+        ):
+            travel_refresh_listing_identifiers.append(projection.listing_identifier)
+            travel_refresh_after = projection.listing_identifier
+
     candidates = ordered[: request.maximum_candidate_listings_examined]
+    price_lineages = {
+        rule.track_identifier: await expanded_runs(
+            (rule.search_run_record_identifier,), request.maximum_ancestry_runs
+        )
+        for rule in (
+            () if request.workspace_price_scope is None else request.workspace_price_scope.tracks
+        )
+    }
+    price_memberships: dict[str, list[str]] = {}
     facebook_statuses: dict[str, ListingStatus] = {}
+    prefetched_projections: dict[str, ComposedListingProjection] = {}
+
+    def listing_request(identifier: str) -> GetComposedListingRequest:
+        return GetComposedListingRequest(
+            listing_identifier=identifier,
+            search_run_record_identifier=runs[0],
+            additional_search_run_record_identifiers=runs[1:21],
+            product_guide_record_identifier=request.filters.product_guide_record_identifier,
+            maximum_gallery_images=request.maximum_gallery_images_per_listing,
+            maximum_analyses=request.maximum_analyses_per_listing,
+        )
+
+    async def prefetch(position: int) -> None:
+        nonlocal projection_ancestry
+        # Keep lookahead evidence bounded even when travel filters reject many
+        # candidates. Consumed projections are removed from this window below.
+        chunk = candidates[position : position + min(20, request.page_size)]
+        missing_statuses = tuple(
+            identifier
+            for identifier in chunk
+            if not identifier.startswith("ebay:") and identifier not in facebook_statuses
+        )
+        if request.filters.statuses and missing_statuses:
+            facebook_statuses.update(
+                await _facebook_listing_statuses(application, missing_statuses, as_of=as_of)
+            )
+        facebook_requests = tuple(
+            listing_request(identifier)
+            for identifier in chunk
+            if not identifier.startswith("ebay:")
+            and (
+                not request.filters.statuses
+                or facebook_statuses[identifier] in request.filters.statuses
+            )
+        )
+        if facebook_requests:
+            if request.workspace_price_scope is not None:
+                for occurrence in await database.facebook_projection_membership_occurrences(
+                    tuple(item.listing_identifier for item in facebook_requests),
+                    facebook_price_runs,
+                    as_of_completion_sequence=as_of,
+                ):
+                    price_memberships.setdefault(occurrence.listing_identifier, []).append(
+                        occurrence.search_run_record_identifier
+                    )
+            if projection_ancestry is None:
+                projection_ancestry = await application._projection_search_scope(
+                    facebook_runs[0],
+                    facebook_runs[1:],
+                    as_of_completion_sequence=as_of,
+                    maximum_runs=facebook_requests[0].maximum_ancestry_runs,
+                )
+            for projection in await _facebook_projections(
+                application,
+                facebook_requests,
+                facebook_runs,
+                as_of,
+                ancestry=projection_ancestry,
+            ):
+                prefetched_projections[projection.listing_identifier] = projection
+        ebay_items = tuple(
+            identifier.removeprefix("ebay:")
+            for identifier in chunk
+            if identifier.startswith("ebay:")
+        )
+        if ebay_items:
+            evidence = await _ebay_bulk_evidence(
+                database, ebay_items, runs, boundary=boundary, as_of=as_of
+            )
+            for item in ebay_items:
+                identifier = "ebay:" + item
+                prefetched_projections[identifier] = await _ebay_projection(
+                    database,
+                    listing_request(identifier),
+                    runs,
+                    boundary=boundary,
+                    as_of=as_of,
+                    prefetched=evidence[item],
+                )
+
     pending: list[ComposedListingProjection] = []
     positions_examined: list[int] = []
     for position, identifier in enumerate(candidates):
@@ -1448,20 +1632,25 @@ async def list_marketplace_composed_search(
                 if not pending:
                     examined = position + 1
                 continue
-        get_request = GetComposedListingRequest(
-            listing_identifier=identifier,
-            search_run_record_identifier=runs[0],
-            additional_search_run_record_identifiers=runs[1:21],
-            product_guide_record_identifier=request.filters.product_guide_record_identifier,
-            maximum_gallery_images=request.maximum_gallery_images_per_listing,
-            maximum_analyses=request.maximum_analyses_per_listing,
+        if identifier not in prefetched_projections:
+            await prefetch(position)
+        projection = prefetched_projections.pop(identifier)
+        price_eligible, price_warnings = workspace_price_eligibility(
+            None if projection.price is None else projection.price.value,
+            marketplace=Marketplace.EBAY
+            if identifier.startswith("ebay:")
+            else Marketplace.FACEBOOK,
+            membership_runs=price_memberships.pop(identifier, ()),
+            scope=request.workspace_price_scope,
+            lineages=price_lineages,
         )
-        if identifier.startswith("ebay:"):
-            projection = await _ebay_projection(
-                database, get_request, runs, boundary=boundary, as_of=as_of
-            )
-        else:
-            projection = await _facebook_projection(application, get_request, facebook_runs, as_of)
+        if not price_eligible:
+            if not pending:
+                examined = position + 1
+            continue
+        projection = projection.model_copy(
+            update={"warnings": tuple(dict.fromkeys((*projection.warnings, *price_warnings)))}
+        )
         pending.append(projection)
         positions_examined.append(position + 1)
         if len(pending) < request.page_size and position + 1 < len(candidates):
@@ -1473,6 +1662,7 @@ async def list_marketplace_composed_search(
             examined = candidate_position
             # Truncation retains presence when the compact transport requests zero reports.
             present = bool(provisional.analyses) or provisional.analyses_truncated
+            diagnose_travel(provisional, present=present)
             if composed_listing_matches_filters(
                 provisional, request.filters, matching_analysis_present=present
             ):
@@ -1489,6 +1679,10 @@ async def list_marketplace_composed_search(
         )
         for provisional, candidate_position in zip(enriched, positions_examined, strict=True):
             examined = candidate_position
+            diagnose_travel(
+                provisional,
+                present=bool(provisional.analyses) or provisional.analyses_truncated,
+            )
             if composed_listing_matches_filters(
                 provisional,
                 request.filters,
@@ -1520,6 +1714,36 @@ async def list_marketplace_composed_search(
         examined_candidate_listing_count=examined,
         candidate_examination_limit_reached=more
         and examined == request.maximum_candidate_listings_examined,
+        travel_estimate_missing_count=travel_estimate_missing_count,
+        travel_estimate_unavailable_count=travel_estimate_unavailable_count,
+        travel_refresh_listing_identifiers=tuple(travel_refresh_listing_identifiers),
+        travel_refresh_listings_truncated=(
+            travel_estimate_missing_count > len(travel_refresh_listing_identifiers)
+        ),
+        travel_refresh_next_cursor=(
+            base64.urlsafe_b64encode(
+                encode_json(
+                    {
+                        "scope": scope,
+                        "as_of": as_of,
+                        "boundary": boundary,
+                        "runs": list(runs),
+                        "after": travel_refresh_after,
+                        "after_sequence": positions[travel_refresh_after],
+                    }
+                ).encode()
+            )
+            .decode()
+            .rstrip("=")
+            if travel_refresh_after is not None
+            and travel_estimate_missing_count > len(travel_refresh_listing_identifiers)
+            else next_cursor
+        ),
+        travel_refresh_hint=travel_filter_refresh_hint(
+            missing_count=travel_estimate_missing_count,
+            unavailable_count=travel_estimate_unavailable_count,
+            routing_configured=application.travel_service is not None,
+        ),
         listings=tuple(selected),
         next_cursor=next_cursor,
     )
@@ -1565,70 +1789,106 @@ async def _facebook_projection(
     as_of: int,
 ) -> ComposedListingProjection:
     """Compose legacy Facebook evidence at the mixed cursor's immutable boundary."""
+    (projection,) = await _facebook_projections(application, (request,), runs, as_of)
+    return projection
+
+
+async def _facebook_projections(
+    application: ReviewApplication,
+    requests: tuple[GetComposedListingRequest, ...],
+    runs: tuple[str, ...],
+    as_of: int,
+    *,
+    ancestry: SearchAncestrySelection | None = None,
+) -> tuple[ComposedListingProjection, ...]:
+    """Share exact scalar, gallery and revision reads across a bounded source batch."""
+    if not requests:
+        return ()
+    if len(requests) > 20 or len({request.listing_identifier for request in requests}) != len(
+        requests
+    ):
+        raise ValueError("Facebook projection batches require at most twenty unique listings")
+    if (
+        len(
+            {
+                (request.product_guide_record_identifier, request.maximum_ancestry_runs)
+                for request in requests
+            }
+        )
+        != 1
+    ):
+        raise ValueError("Facebook projection batches require one guide and ancestry policy")
+    identifiers = tuple(request.listing_identifier for request in requests)
+    first = next(iter(requests))
     database = application.database
     observations = await database.facebook_projection_item_observations(
-        (request.listing_identifier,), as_of_completion_sequence=as_of, maximum_per_listing=101
+        identifiers, as_of_completion_sequence=as_of, maximum_per_listing=101
     )
     observations_by_listing, truncated = application._bounded_observations_by_listing(
         observations, maximum_per_listing=100
     )
     cards = await database.facebook_projection_search_cards(
-        (request.listing_identifier,), as_of_completion_sequence=as_of, maximum_per_listing=101
+        identifiers, as_of_completion_sequence=as_of, maximum_per_listing=101
     )
     cards_by_listing, truncated_cards = application._bounded_search_cards_by_listing(
         cards, maximum_per_listing=100
     )
     statuses = await database.facebook_projection_search_occurrences(
-        (request.listing_identifier,), as_of_completion_sequence=as_of
+        identifiers, as_of_completion_sequence=as_of
     )
     analyses = await application._projection_analyses_by_listing(
-        (request.listing_identifier,),
-        product_guide_record_identifier=request.product_guide_record_identifier,
+        identifiers,
+        product_guide_record_identifier=first.product_guide_record_identifier,
         maximum_per_listing=21,
         as_of_completion_sequence=as_of,
     )
-    ancestry = await application._projection_search_scope(
-        runs[0],
-        runs[1:],
-        as_of_completion_sequence=as_of,
-        maximum_runs=request.maximum_ancestry_runs,
-    )
+    if ancestry is None:
+        ancestry = await application._projection_search_scope(
+            runs[0],
+            runs[1:],
+            as_of_completion_sequence=as_of,
+            maximum_runs=first.maximum_ancestry_runs,
+        )
     occurrences = await database.facebook_projection_membership_occurrences(
-        (request.listing_identifier,),
+        identifiers,
         tuple((r.record_identifier, r.internal_search_run_identifier) for r in ancestry.runs),
         as_of_completion_sequence=as_of,
     )
-    from carl.core.composed_projection import compose_search_membership
-
-    membership = compose_search_membership(
-        listing_identifier=request.listing_identifier, ancestry=ancestry, occurrences=occurrences
-    )
     galleries = await application._projection_galleries(
-        {request.listing_identifier: observations_by_listing.get(request.listing_identifier, ())},
+        {identifier: observations_by_listing.get(identifier, ()) for identifier in identifiers},
         as_of_completion_sequence=as_of,
     )
-    projection, _ = application._compose_listing_projection(
-        request.listing_identifier,
-        observations=observations_by_listing.get(request.listing_identifier, ()),
-        search_cards=cards_by_listing.get(request.listing_identifier, ()),
-        search_statuses=statuses,
-        analyses=analyses.get(request.listing_identifier, ()),
-        as_of_completion_sequence=as_of,
-        product_guide_record_identifier=request.product_guide_record_identifier,
-        maximum_analyses=request.maximum_analyses,
-        maximum_gallery_images=request.maximum_gallery_images,
-        gallery=galleries.get(request.listing_identifier),
-        membership=membership,
-        warnings=tuple(
-            w
-            for flag, w in (
-                (request.listing_identifier in truncated, "item_observation_history_truncated"),
-                (request.listing_identifier in truncated_cards, "search_card_history_truncated"),
-            )
-            if flag
-        ),
-    )
-    return projection
+    statuses_by_listing: dict[str, list[StatusObservationCandidate]] = {}
+    for status in statuses:
+        statuses_by_listing.setdefault(status.listing_identifier, []).append(status)
+    projections: list[ComposedListingProjection] = []
+    for request in requests:
+        identifier = request.listing_identifier
+        projection, _ = application._compose_listing_projection(
+            identifier,
+            observations=observations_by_listing.get(identifier, ()),
+            search_cards=cards_by_listing.get(identifier, ()),
+            search_statuses=tuple(statuses_by_listing.get(identifier, ())),
+            analyses=analyses.get(identifier, ()),
+            as_of_completion_sequence=as_of,
+            product_guide_record_identifier=request.product_guide_record_identifier,
+            maximum_analyses=request.maximum_analyses,
+            maximum_gallery_images=request.maximum_gallery_images,
+            gallery=galleries.get(identifier),
+            membership=compose_search_membership(
+                listing_identifier=identifier, ancestry=ancestry, occurrences=occurrences
+            ),
+            warnings=tuple(
+                warning
+                for present, warning in (
+                    (identifier in truncated, "item_observation_history_truncated"),
+                    (identifier in truncated_cards, "search_card_history_truncated"),
+                )
+                if present
+            ),
+        )
+        projections.append(projection)
+    return tuple(projections)
 
 
 async def ebay_candidate_sources(
