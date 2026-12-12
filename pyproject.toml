@@ -22,7 +22,7 @@ dependencies = [
   "shapely>=2",
   "tomlkit>=0.13",
   "trio>=0.30",
-  "wreq==0.13.0",
+  "wreq==0.13.1",
   "zstandard>=0.23",
 ]
 
