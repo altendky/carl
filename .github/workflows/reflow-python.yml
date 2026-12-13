@@ -95,7 +95,7 @@ jobs:
 
       - name: Upload test results to Mergify CI Insights
         if: ${{ !cancelled() && env.MERGIFY_TOKEN_AVAILABLE == 'true' && hashFiles('test-results.xml') != '' }}
-        uses: mergifyio/gha-mergify-ci@00ca39c149ba92c4aa966677432a05bfbf643757 # v41
+        uses: mergifyio/gha-mergify-ci@941f81d3bcd2bf96af13d787e54af463c44d1311 # v42
         with:
           token: ${{ secrets.MERGIFY_TOKEN }}
           report_path: test-results.xml
