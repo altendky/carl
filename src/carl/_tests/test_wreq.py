@@ -2,6 +2,7 @@ import json
 from collections.abc import AsyncGenerator, Iterable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from threading import get_ident
 from typing import cast, final
@@ -319,7 +320,7 @@ async def test_profiled_acquisition_runs_in_thread_and_records_truthful_provenan
 
     transport = acquisition.record["transport"]
     assert transport["implementation"] == "wreq"
-    assert transport["implementation_version"] == "0.13.0"
+    assert transport["implementation_version"] == version("wreq")
     assert transport["emulation_profile"] == settings.emulation_profile
     assert transport["emulation_platform"] == settings.emulation_platform
     assert transport["execution_mode"] == "blocking_worker_thread"
@@ -983,7 +984,7 @@ def test_wreq_transport_settings_are_secret_free_and_explicit() -> None:
     settings = WreqTransportSettings()
     safe = settings.safe_configuration(RequestPlan(url="https://www.ebay.com/"))
 
-    assert safe["implementation_version"] == "0.13.0"
+    assert safe["implementation_version"] == version("wreq")
     assert safe["emulation_profile"] == "Chrome154"
     assert safe["emulation_platform"] == "Linux"
     assert safe["profile_default_headers"] is True
