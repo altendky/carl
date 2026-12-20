@@ -82,6 +82,7 @@ from carl.core.composed_projection import (
     select_status,
     status_candidate_from_item_observation,
     travel_filter_estimate_exclusion,
+    travel_filter_estimate_inclusion,
     travel_filter_refresh_hint,
     truncate_analysis_selection,
     truncate_composed_gallery,
@@ -953,12 +954,12 @@ class ReviewApplication:
             code_provenance=code_provenance,
             source_tree_sha256=source_tree_sha256,
             capabilities=(
-                ServerCapability(identity=("carl", "mcp", "instructions"), version=71),
-                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=54),
+                ServerCapability(identity=("carl", "mcp", "instructions"), version=72),
+                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=55),
                 ServerCapability(
                     identity=("carl", "facebook", "price_partition_search_only"), version=1
                 ),
-                ServerCapability(identity=("carl", "review", "driving_estimates"), version=4),
+                ServerCapability(identity=("carl", "review", "driving_estimates"), version=5),
                 ServerCapability(identity=("carl", "mcp", "response_pages"), version=4),
                 ServerCapability(identity=("carl", "marketplace", "search_pipeline"), version=1),
                 ServerCapability(identity=("carl", "activity", "snapshot"), version=4),
@@ -1003,7 +1004,7 @@ class ReviewApplication:
                 ServerCapability(identity=("carl", "review", "composed_projection"), version=9),
                 ServerCapability(identity=("carl", "review", "workspace"), version=12),
                 ServerCapability(identity=("carl", "review", "workspace_bulk_review"), version=6),
-                ServerCapability(identity=("carl", "travel", "workspace_route_refresh"), version=1),
+                ServerCapability(identity=("carl", "travel", "workspace_route_refresh"), version=2),
                 ServerCapability(
                     identity=("carl", "review", "revert_workspace_bulk_review"), version=1
                 ),
@@ -3981,6 +3982,25 @@ class ReviewApplication:
             cursor = page.next_cursor
             if cursor is None:
                 break
+        travel_included = request.include_travel or request.travel.active
+        included_unknown = tuple(
+            (item.projection.listing_identifier, inclusion)
+            for item in selected
+            if (
+                inclusion := travel_filter_estimate_inclusion(
+                    item.projection.route_estimate, request.travel
+                )
+            )
+            is not None
+        )
+        for listing, inclusion in included_unknown:
+            if inclusion != "missing" or listing in travel_refresh_listing_identifiers:
+                continue
+            if len(travel_refresh_listing_identifiers) < request.page_size:
+                travel_refresh_listing_identifiers[listing] = None
+            else:
+                travel_refresh_listings_truncated = True
+        included_missing = any(inclusion == "missing" for _, inclusion in included_unknown)
         record_identifier = self.new_identifier()
         batch = ReviewBatch(
             record_identifier=record_identifier,
@@ -3998,11 +4018,17 @@ class ReviewApplication:
             ),
             travel_estimate_missing_count=travel_missing_count,
             travel_estimate_unavailable_count=travel_unavailable_count,
-            route_refresh_required=travel_missing_count > 0,
+            travel_included=travel_included,
+            travel_estimate_included_unknown_count=len(included_unknown),
+            route_refresh_required=travel_missing_count > 0 or included_missing,
             travel_refresh_hint=travel_filter_refresh_hint(
                 missing_count=travel_missing_count,
                 unavailable_count=travel_unavailable_count,
                 routing_configured=self.travel_service is not None,
+                included_unknown_count=len(included_unknown),
+                included_missing_count=sum(
+                    inclusion == "missing" for _, inclusion in included_unknown
+                ),
             ),
             travel_refresh_listing_identifiers=tuple(travel_refresh_listing_identifiers),
             travel_refresh_listings_truncated=(

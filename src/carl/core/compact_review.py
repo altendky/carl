@@ -20,6 +20,7 @@ from carl.core.models import JsonValue, StrictModel
 from carl.core.review_response_pages import PagedReviewBatchAcquisition
 from carl.core.review_workspace import (
     ListingReviewRecord,
+    MissingRouteEstimate,
     ProjectionRevisionComponent,
     ReviewBatchAcquisition,
     ReviewBatchItem,
@@ -154,6 +155,7 @@ class CompactReviewBatch(StrictModel):
     scan_stop_reason: Literal["batch_full", "scan_limit", "exhausted"] | None = None
     travel_estimate_missing_count: int = Field(default=0, ge=0)
     travel_estimate_unavailable_count: int = Field(default=0, ge=0)
+    travel_estimate_included_unknown_count: int = Field(default=0, ge=0)
     route_refresh_required: bool = False
     travel_refresh_hint: str | None = None
     travel_refresh_listing_identifiers: tuple[str, ...] = Field(default=(), max_length=100)
@@ -219,6 +221,7 @@ def _compact_item(
     include_gallery: bool = False,
     include_analyses: bool = False,
     analysis_texts: Mapping[str, str | None] | None = None,
+    travel_included: bool = False,
 ) -> CompactReviewItem:
     def value(name: str) -> JsonValue:
         field = getattr(projection, name)
@@ -270,7 +273,11 @@ def _compact_item(
         saved_image_count=None if gallery is None else gallery.saved_image_count,
         analysis_available=bool(projection.analyses) or projection.analyses_truncated,
         warnings=projection.warnings,
-        route_estimate=projection.route_estimate,
+        route_estimate=(
+            MissingRouteEstimate()
+            if projection.route_estimate is None and travel_included
+            else projection.route_estimate
+        ),
         analyses=(
             tuple(
                 _compact_analysis(
@@ -361,7 +368,10 @@ def compact_review_acquisition(
 ) -> CompactReviewBatchAcquisition:
     sellers: dict[str, JsonValue] = {}
     batch = acquisition.batch
-    items = tuple(_compact_item(item.projection, item, sellers) for item in batch.items)
+    items = tuple(
+        _compact_item(item.projection, item, sellers, travel_included=batch.travel_included)
+        for item in batch.items
+    )
     return CompactReviewBatchAcquisition(
         batch=CompactReviewBatch(
             record_identifier=batch.record_identifier,
@@ -374,6 +384,7 @@ def compact_review_acquisition(
             scan_stop_reason=batch.scan_stop_reason,
             travel_estimate_missing_count=batch.travel_estimate_missing_count,
             travel_estimate_unavailable_count=batch.travel_estimate_unavailable_count,
+            travel_estimate_included_unknown_count=batch.travel_estimate_included_unknown_count,
             route_refresh_required=batch.route_refresh_required,
             travel_refresh_hint=batch.travel_refresh_hint,
             travel_refresh_listing_identifiers=batch.travel_refresh_listing_identifiers,

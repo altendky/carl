@@ -10,6 +10,7 @@ from carl.core.components import Component, ComponentId
 from carl.core.composed_projection import ListingStatus
 from carl.core.listing_identity import LISTING_IDENTIFIER_PATTERN
 from carl.core.models import StrictModel
+from carl.core.work import SchedulingScope, SchedulingScopeKind, WorkDefinition
 
 WORKSPACE_ROUTE_REFRESH_RECEIPT_KIND = ("carl", "travel", "workspace_route_refresh_receipt")
 REQUEST_WORKSPACE_ROUTE_REFRESH = ComponentId(("carl", "travel", "request_workspace_route_refresh"))
@@ -26,6 +27,10 @@ class RequestWorkspaceRouteRefresh(StrictModel):
         default=(ListingStatus.AVAILABLE,), min_length=1, max_length=5
     )
     only_missing_or_expired: bool = True
+    include_expired: bool = Field(
+        default=True,
+        description="With only_missing_or_expired, also re-route expired estimates; false queues only listings with no retained estimate.",
+    )
     maximum_scan_seconds: float = Field(default=10, gt=0, le=30)
 
     @field_validator("request_identifier", "workspace_record_identifier", "batch_record_identifier")
@@ -90,3 +95,39 @@ def _component_marker(*_args: object, **_kwargs: object) -> None:
 
 def workspace_route_refresh_component() -> Component:
     return Component(REQUEST_WORKSPACE_ROUTE_REFRESH, 1, _component_marker)
+
+
+WORKSPACE_ROUTE_BACKFILL_WORK_KIND = ("carl", "travel", "workspace_route_backfill")
+WORKSPACE_ROUTE_BACKFILL = ComponentId(("carl", "travel", "workspace_route_backfill"))
+# Let a refresh-all's sibling track refreshes share one backfill.
+WORKSPACE_ROUTE_BACKFILL_DELAY_NS = 60_000_000_000
+
+
+class WorkspaceRouteBackfillPayload(StrictModel):
+    """Route current workspace members that have no retained estimate at all."""
+
+    workspace_record_identifier: str = Field(min_length=1)
+    request_identifier: str = Field(min_length=1, max_length=100)
+
+
+def workspace_route_backfill_work(
+    *, identifier: str, payload: WorkspaceRouteBackfillPayload, not_before_utc_ns: int
+) -> WorkDefinition:
+    return WorkDefinition(
+        identifier=identifier,
+        kind=WORKSPACE_ROUTE_BACKFILL_WORK_KIND,
+        payload_schema_version=1,
+        payload=payload.model_dump(mode="json"),
+        deduplication_identity=("workspace_route_backfill", payload.workspace_record_identifier),
+        not_before_utc_ns=not_before_utc_ns,
+        scopes=(
+            SchedulingScope(kind=SchedulingScopeKind.OVERALL, identity=()),
+            SchedulingScope(
+                kind=SchedulingScopeKind.WORK_KIND, identity=WORKSPACE_ROUTE_BACKFILL_WORK_KIND
+            ),
+        ),
+    )
+
+
+def workspace_route_backfill_component() -> Component:
+    return Component(WORKSPACE_ROUTE_BACKFILL, 1, _component_marker)

@@ -12,7 +12,10 @@ from carl._tests.test_review_bulk_claim_ownership import _bulk
 from carl._tests.test_review_workspace import _provenance
 from carl.core.composed_projection import ComposedListingPage, ListComposedSearchRequest
 from carl.core.models import CodeProvenance
-from carl.core.review_response_pages import PagedReviewBatchAcquisition
+from carl.core.review_response_pages import (
+    GetReviewBatchPageRequest,
+    PagedReviewBatchAcquisition,
+)
 from carl.core.review_workspace import AcquireReviewBatchRequest, ReviewBatchAcquisition
 from carl.core.travel import TravelFilters
 from carl.io.sqlite import Database
@@ -263,3 +266,76 @@ async def test_route_continuation_preserves_overflow_across_source_pages(
             str(100 + i) for i in range(20, 30)
         )
         assert following.batch.travel_refresh_next_cursor is None
+
+
+@pytest.mark.parametrize("include_unknown", (False, True))
+async def test_included_unknown_routes_are_counted_and_reported_per_item(
+    tmp_path: Path, include_unknown: bool
+) -> None:
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        app = ReviewApplication(database, tmp_path, code_provenance=_provenance_async)
+        workspace = await _workspace(app, 1)
+        response = await app.acquire_review_batch(
+            AcquireReviewBatchRequest(
+                workspace_record_identifier=workspace.record_identifier,
+                request_identifier=f"included-unknown-{include_unknown}",
+                owner_identifier="owner",
+                compact=True,
+                travel=TravelFilters(
+                    maximum_driving_distance_miles=100, include_unknown=include_unknown
+                ),
+            )
+        )
+        assert isinstance(response, PagedReviewBatchAcquisition)
+        batch = response.batch
+        if not include_unknown:
+            assert batch.total_items == 0
+            assert batch.travel_estimate_included_unknown_count == 0
+            assert batch.travel_estimate_missing_count == 2
+            return
+        assert batch.total_items == 2
+        assert batch.travel_estimate_missing_count == 0
+        assert batch.travel_estimate_included_unknown_count == 2
+        assert batch.route_refresh_required
+        assert len(batch.travel_refresh_listing_identifiers) == 2
+        assert "include_unknown=true" in (batch.travel_refresh_hint or "")
+        assert "batch_record_identifier" in (batch.travel_refresh_hint or "")
+        assert all(
+            item.projection.route_estimate is not None
+            and item.projection.route_estimate.status == "missing"
+            for item in batch.items
+        )
+        page = await app.get_review_batch_page(
+            GetReviewBatchPageRequest(batch_record_identifier=batch.record_identifier)
+        )
+        assert page.travel_estimate_included_unknown_count == 2
+        assert '"route_estimate":{"status":"missing"}' in page.model_dump_json()
+
+
+@pytest.mark.parametrize("include_travel", (False, True))
+async def test_unfiltered_travel_reports_missing_status_without_requiring_refresh(
+    tmp_path: Path, include_travel: bool
+) -> None:
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        app = ReviewApplication(database, tmp_path, code_provenance=_provenance_async)
+        workspace = await _workspace(app, 1)
+        response = await app.acquire_review_batch(
+            AcquireReviewBatchRequest(
+                workspace_record_identifier=workspace.record_identifier,
+                request_identifier="unfiltered-travel",
+                owner_identifier="owner",
+                compact=True,
+                include_travel=include_travel,
+            )
+        )
+        assert isinstance(response, PagedReviewBatchAcquisition)
+        batch = response.batch
+        assert batch.total_items == 2
+        assert batch.travel_estimate_included_unknown_count == 0
+        assert not batch.route_refresh_required
+        assert {
+            None
+            if item.projection.route_estimate is None
+            else item.projection.route_estimate.status
+            for item in batch.items
+        } == ({"missing"} if include_travel else {None})

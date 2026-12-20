@@ -15,7 +15,7 @@ import apsw
 
 from carl.core.fair_scheduling import SchedulingContext, SchedulingServiceClass
 from carl.core.json import encode_json
-from carl.core.models import CodeProvenance, NamedInput, NamedOutput, RecordDraft
+from carl.core.models import CodeProvenance, JsonValue, NamedInput, NamedOutput, RecordDraft
 from carl.core.review_errors import ReviewInputError
 from carl.core.review_workspace import ReviewBatch
 from carl.core.travel import TravelService, travel_estimate_is_current
@@ -39,7 +39,10 @@ from carl.core.workspace_route_refresh import (
 from carl.io.provenance import process_invocation
 from carl.io.selected_workspace_scope import expand_workspace_run_ancestry
 from carl.io.sqlite import Database
-from carl.refresh_route_workers import _route_inputs
+from carl.refresh_route_workers import (
+    _route_inputs,
+    workspace_refresh_route_deduplication_identity,
+)
 from carl.workspace_listing_evidence import workspace_listing_projections
 from carl.workspace_listing_protocol import WorkspaceListingApplication
 
@@ -114,17 +117,31 @@ async def _members(
     return tuple(str(row[0]) for row in rows)
 
 
+def _request_identity(
+    request: RequestWorkspaceRouteRefresh, *, exclude: set[str] | None = None
+) -> dict[str, JsonValue]:
+    """Keep replay and cursor hashes stable for requests that leave newer fields at defaults."""
+    value = request.model_dump(mode="json", exclude=exclude)
+    if request.include_expired:
+        del value["include_expired"]
+    return value
+
+
 def _utc(value: int) -> str:
     return datetime.fromtimestamp(value / 1_000_000_000, UTC).isoformat()
 
 
 async def request_workspace_route_refresh(
-    application: WorkspaceRouteRefreshApplication, request: RequestWorkspaceRouteRefresh
+    application: WorkspaceRouteRefreshApplication,
+    request: RequestWorkspaceRouteRefresh,
+    *,
+    service_class: SchedulingServiceClass = SchedulingServiceClass.INTERACTIVE,
+    share_search_refresh_routes: bool = False,
 ) -> WorkspaceRouteRefreshResult:
     """Queue one resumable page, without provider calls or review/claim mutations."""
     database = application.database
     receipt_identifier = workspace_route_refresh_receipt_identifier(request.request_identifier)
-    request_sha = sha256(encode_json(request.model_dump(mode="json")).encode()).hexdigest()
+    request_sha = sha256(encode_json(_request_identity(request)).encode()).hexdigest()
 
     def replay(stored: WorkspaceRouteRefreshReceipt) -> WorkspaceRouteRefreshResult:
         if stored.request_sha256 != request_sha:
@@ -140,8 +157,8 @@ async def request_workspace_route_refresh(
         raise ReviewInputError("Routing service is not configured")
     scope_sha = sha256(
         encode_json(
-            request.model_dump(
-                mode="json",
+            _request_identity(
+                request,
                 exclude={"request_identifier", "cursor", "page_size", "maximum_scan_seconds"},
             )
         ).encode()
@@ -242,9 +259,12 @@ async def request_workspace_route_refresh(
                     identifier
                     for identifier in matching
                     if identifier not in retained
-                    or not travel_estimate_is_current(
-                        TravelEstimateRecord.model_validate(retained[identifier][1]).estimate,
-                        now_utc_ns=application.utc_now_ns(),
+                    or (
+                        request.include_expired
+                        and not travel_estimate_is_current(
+                            TravelEstimateRecord.model_validate(retained[identifier][1]).estimate,
+                            now_utc_ns=application.utc_now_ns(),
+                        )
                     )
                 )
     except (TimeoutError, apsw.InterruptError, apsw.BusyError) as error:
@@ -280,7 +300,18 @@ async def request_workspace_route_refresh(
         work = tuple(
             [
                 await database.enqueue_work(
-                    refresh_listing_route_work(payload),
+                    # A background backfill shares an active search refresh route job.
+                    refresh_listing_route_work(payload).model_copy(
+                        update={
+                            "deduplication_identity": workspace_refresh_route_deduplication_identity(
+                                request.workspace_record_identifier,
+                                payload.request.listing_identifier,
+                                payload.destination_identity,
+                            )
+                        }
+                    )
+                    if share_search_refresh_routes
+                    else refresh_listing_route_work(payload),
                     WorkRequester(
                         request_identifier=application.new_identifier(),
                         kind=("carl", "workspace", "route_refresh"),
@@ -288,7 +319,7 @@ async def request_workspace_route_refresh(
                         scheduling=SchedulingContext(
                             root_request_identifier=receipt_identifier,
                             workspace_identifier=request.workspace_record_identifier,
-                            service_class=SchedulingServiceClass.INTERACTIVE,
+                            service_class=service_class,
                         ),
                         context={
                             "request_identifier": request.request_identifier,

@@ -24,16 +24,29 @@ from carl.core.travel_refresh import (
 )
 from carl.core.work import WorkRequester
 from carl.core.worker import AttemptContext, RetryWork
+from carl.core.workspace_route_refresh import (
+    WORKSPACE_ROUTE_BACKFILL_DELAY_NS,
+    WorkspaceRouteBackfillPayload,
+    workspace_route_backfill_work,
+)
 from carl.io.sqlite import Database
 from carl.marketplace_projection import _boundary, _records
 
 _BATCH_SIZE = 32
 _SAMPLE_SIZE = 20
 _REQUESTER_KIND = ("carl", "workspace_refresh", "route")
+_BACKFILL_REQUESTER_KIND = ("carl", "workspace_refresh", "route_backfill")
 
 
 def _identifier(*parts: str) -> str:
     return str(uuid5(NAMESPACE_URL, "\x1f".join(parts)))
+
+
+def workspace_refresh_route_deduplication_identity(
+    workspace_identifier: str, listing_identifier: str, destination_identity: str
+) -> tuple[str, ...]:
+    """Let concurrent workspace route requests share one active job per destination."""
+    return ("workspace_refresh", workspace_identifier, listing_identifier, destination_identity)
 
 
 type RouteInputs = tuple[TravelDestination, tuple[str, ...]]
@@ -175,6 +188,47 @@ async def _ebay_route_inputs(
     return result
 
 
+async def _queue_workspace_route_backfill(
+    *,
+    database: Database,
+    workspace_identifier: str,
+    context: AttemptContext,
+    new_identifier: Callable[[], str],
+    utc_now_ns: Callable[[], int],
+) -> str:
+    """Route members outside the refreshed run that have no estimate, once per workspace."""
+    identifier = _identifier(context.work_item_identifier, "route_backfill")
+    # A retried attempt reuses its committed requester edge instead of re-inserting it.
+    for _, work_identifier in await database.requested_work_for_requesters(
+        requester_kind=_BACKFILL_REQUESTER_KIND, requester_identifiers=(identifier,)
+    ):
+        return work_identifier
+    enqueued = await database.enqueue_work_with_requests(
+        workspace_route_backfill_work(
+            identifier=identifier,
+            payload=WorkspaceRouteBackfillPayload(
+                workspace_record_identifier=workspace_identifier,
+                request_identifier=identifier,
+            ),
+            not_before_utc_ns=utc_now_ns() + WORKSPACE_ROUTE_BACKFILL_DELAY_NS,
+        ),
+        WorkRequester(
+            request_identifier=_identifier(identifier, "request"),
+            kind=_BACKFILL_REQUESTER_KIND,
+            # Not the workspace: the backfill's own route jobs report workspace activity,
+            # while its delayed coordinator must not hold workspace status non-idle.
+            identifier=identifier,
+            context={
+                "workspace_record_identifier": workspace_identifier,
+                "search_refresh_work_identifier": context.work_item_identifier,
+            },
+        ),
+        event_identifier=new_identifier(),
+        enqueued_at_utc_ns=utc_now_ns(),
+    )
+    return enqueued.work_item_identifier
+
+
 async def queue_workspace_refresh_routes(
     *,
     database: Database,
@@ -240,11 +294,8 @@ async def queue_workspace_refresh_routes(
             )
             definition = refresh_listing_route_work(payload).model_copy(
                 update={
-                    "deduplication_identity": (
-                        "workspace_refresh",
-                        workspace_identifier,
-                        listing_identifier,
-                        payload.destination_identity,
+                    "deduplication_identity": workspace_refresh_route_deduplication_identity(
+                        workspace_identifier, listing_identifier, payload.destination_identity
                     )
                 }
             )
@@ -281,6 +332,15 @@ async def queue_workspace_refresh_routes(
         if len(sample) < _SAMPLE_SIZE:
             sample.append(work_identifier)
     complete = end == len(listing_identifiers)
+    backfill_work_identifier = checkpoint.get("route_backfill_work_identifier")
+    if complete and backfill_work_identifier is None:
+        backfill_work_identifier = await _queue_workspace_route_backfill(
+            database=database,
+            workspace_identifier=workspace_identifier,
+            context=context,
+            new_identifier=new_identifier,
+            utc_now_ns=utc_now_ns,
+        )
     return RetryWork(
         delay_ns=0,
         reason={"kind": "continue_refresh", "next_stage": "images" if complete else "routes"},
@@ -298,6 +358,7 @@ async def queue_workspace_refresh_routes(
                 "historical-only listings are excluded."
             ),
             "route_refresh_work_identifier_sample": sample,
+            "route_backfill_work_identifier": backfill_work_identifier,
             "route_refresh_followup": (
                 "Routes run asynchronously as workspace work. Wait for route work to finish "
                 "and acquire a fresh review batch before applying travel filters."

@@ -532,6 +532,12 @@ class ListWorkspaceListingsRequest(StrictModel):
         return value
 
 
+class MissingRouteEstimate(StrictModel):
+    """No current retained route for the current origin and listing location."""
+
+    status: Literal["missing"] = "missing"
+
+
 class WorkspaceListingSummary(StrictModel):
     """Compact workspace index entry; use get_workspace_listing for evidence."""
 
@@ -552,7 +558,7 @@ class WorkspaceListingSummary(StrictModel):
     analysis_available: bool
     projection_revision_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     warnings: tuple[str, ...] = Field(default=(), max_length=20)
-    route_estimate: TravelEstimate | None = None
+    route_estimate: TravelEstimate | MissingRouteEstimate | None = None
 
 
 class WorkspaceListingPage(StrictModel):
@@ -869,9 +875,19 @@ class ReviewBatch(StrictModel):
     travel_estimate_missing_count: int = Field(
         default=0,
         ge=0,
-        description="Missing or expired routes among scanned status/price-matching candidates before review-state and claim filtering; can include reviewed or claimed listings. Not a workspace-wide total or eligible-item count.",
+        description="Missing or expired routes that a strict travel filter (include_unknown=false) excluded among scanned status/price-matching candidates before review-state and claim filtering; can include reviewed or claimed listings. Always zero with include_unknown=true; see travel_estimate_included_unknown_count. Not a workspace-wide total or eligible-item count.",
     )
     travel_estimate_unavailable_count: int = Field(default=0, ge=0)
+    travel_included: bool = Field(
+        default=False,
+        description="Route estimates were attached when the batch was built; item route status is reported explicitly.",
+    )
+    travel_estimate_included_unknown_count: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description="Batch items without a ready route that an active travel filter admitted only through include_unknown.",
+    )
     route_refresh_required: bool = False
     travel_refresh_hint: str | None = None
     travel_refresh_listing_identifiers: tuple[

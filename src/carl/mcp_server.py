@@ -443,8 +443,11 @@ ZIPs. Setup verifies a new immutable version before activation; old versions rem
 Use list_travel_datasets for paged versions and activate_travel_dataset to roll back. Full
 verify=true status and activation queue exact dataset maintenance on the execution worker and wait
 for its retained result. If no worker runs, the durable job remains queued and the error identifies it.
-Listing reads use retained route estimates. Workspace refreshes queue route followups asynchronously;
-wait for workspace route work to finish and acquire a fresh batch before applying strict travel filters.
+Listing reads use retained route estimates. Workspace refreshes queue route followups asynchronously
+for the refreshed run's listings, then about a minute later one shared background backfill per
+workspace queues routes for other current available members with no retained estimate (expired
+estimates are not re-routed by it); wait for workspace route work to finish and acquire a fresh
+batch before applying strict travel filters.
 Use request_listing_route_refresh for an individual missing or outdated estimate. Set
 include_travel=false to skip retained routing estimates; active
 filters.travel thresholds still require estimates. Travel filters accept maximum_driving_distance_miles
@@ -464,8 +467,14 @@ current status/location inputs, defaults to available listings and missing/expir
 and skips current ready or settled outside-coverage estimates. Reviews and claims do not restrict
 these route requests. Follow its next_cursor with a new request_identifier until has_more=false;
 replay an identical request to recover its receipt. No geocoding/routing runs during intake.
-Batch travel_estimate_missing_count is a scan-local count before review-state/claim filtering;
-it can include reviewed or claimed listings and is not an eligible review count or workspace total.
+Batch travel_estimate_missing_count is a scan-local count of routes a strict travel filter
+(include_unknown=false) excluded before review-state/claim filtering; it can include reviewed or
+claimed listings, is not an eligible review count or workspace total, and is zero with
+include_unknown=true. travel_estimate_included_unknown_count counts batch items an active travel
+filter admitted only through include_unknown=true; missing ones set route_refresh_required. When a
+batch was built with travel, each item summary's route_estimate is present with status ready,
+unavailable, or missing. request_workspace_route_refresh include_expired=false queues only
+listings with no retained estimate.
 Status, scalar fields, a coherent
 gallery, analyses, and membership select evidence independently and can have different ages;
 the boundary does not imply that their sources were observed together. Re-extraction does not

@@ -343,11 +343,34 @@ class ComposedListingPage(StrictModel):
 
 
 def travel_filter_refresh_hint(
-    *, missing_count: int, unavailable_count: int, routing_configured: bool = True
+    *,
+    missing_count: int,
+    unavailable_count: int,
+    routing_configured: bool = True,
+    included_unknown_count: int = 0,
+    included_missing_count: int = 0,
 ) -> str | None:
     """Explain unknown-route exclusions without treating too-far routes as missing."""
     if missing_count == unavailable_count == 0:
-        return None
+        if not included_unknown_count:
+            return None
+        return (
+            f"{included_unknown_count} batch item(s) have no ready driving estimate and were "
+            "included only because travel.include_unknown=true, so the distance/duration filter "
+            "did not judge them. Their route_estimate.status is missing or unavailable. "
+            + (
+                (
+                    ""
+                    if routing_configured
+                    else "Configure the routing service before requesting estimates. "
+                )
+                + "Use request_workspace_route_refresh with batch_record_identifier to queue "
+                "routes for this batch's missing items, then acquire a fresh batch after the "
+                "work finishes."
+                if included_missing_count
+                else "Check their unavailable_reason and listing location or routing inputs."
+            )
+        )
     reason = (
         "Missing or expired driving estimates were excluded. Listing reads do not compute routes. "
         if missing_count
@@ -393,6 +416,17 @@ def travel_filter_estimate_exclusion(
     ):
         return "unavailable"
     return None
+
+
+def travel_filter_estimate_inclusion(
+    estimate: TravelEstimate | None, filters: TravelFilters
+) -> Literal["missing", "unavailable"] | None:
+    """Diagnose unknown estimates that an active filter admitted only through include_unknown."""
+    if not filters.active or not filters.include_unknown:
+        return None
+    return travel_filter_estimate_exclusion(
+        estimate, filters.model_copy(update={"include_unknown": False})
+    )
 
 
 class ListingObservationCandidate(StrictModel):

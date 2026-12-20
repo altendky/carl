@@ -716,17 +716,17 @@ async def test_mcp_tool_discovery_and_empty_guide_listing(tmp_path: Path) -> Non
             assert capability_versions[("carl", "facebook", "search_run_membership")] == 1
             assert capability_versions[("carl", "facebook", "analysis_batch")] == 6
             assert capability_versions[("carl", "review", "provenance_summary")] == 1
-            assert capability_versions[("carl", "mcp", "instructions")] == 71
+            assert capability_versions[("carl", "mcp", "instructions")] == 72
             assert capability_versions[("carl", "facebook", "price_partition_search_only")] == 1
             assert capability_versions[("carl", "facebook", "analysis_timeout_retry")] == 1
-            assert capability_versions[("carl", "mcp", "tool_contracts")] == 54
+            assert capability_versions[("carl", "mcp", "tool_contracts")] == 55
             assert capability_versions[("carl", "mcp", "response_pages")] == 4
             assert capability_versions[("carl", "marketplace", "search_pipeline")] == 1
             assert capability_versions[("carl", "review", "workspace_work")] == 4
             assert capability_versions[("carl", "review", "composed_projection")] == 9
             assert capability_versions[("carl", "review", "workspace")] == 12
             assert capability_versions[("carl", "review", "workspace_bulk_review")] == 6
-            assert capability_versions[("carl", "travel", "workspace_route_refresh")] == 1
+            assert capability_versions[("carl", "travel", "workspace_route_refresh")] == 2
             assert capability_versions[("carl", "review", "revert_workspace_bulk_review")] == 1
             assert capability_versions[("carl", "review", "workspace_product_guides")] == 1
             assert capability_versions[("carl", "review", "product_guides")] == 1

@@ -96,6 +96,10 @@ from carl.travel_data_workers import build_travel_data_worker_registry
 from carl.travel_maintenance_workers import build_travel_maintenance_worker_registry
 from carl.travel_stages import TravelStageDependencies, build_travel_stage_registry
 from carl.travel_workers import TravelWorkerDependencies, build_travel_worker_registry
+from carl.workspace_route_backfill_workers import (
+    WorkspaceRouteBackfillDependencies,
+    build_workspace_route_backfill_worker_registry,
+)
 
 
 def _identifier() -> str:
@@ -417,6 +421,16 @@ async def _managed_owned_worker_pool(
         )
     )
     maintenance = build_travel_maintenance_worker_registry(TravelDataManager(directories))
+    route_backfill_registry = build_workspace_route_backfill_worker_registry(
+        WorkspaceRouteBackfillDependencies(
+            application=ReviewApplication(
+                database=database,
+                repository_root=repository_root,
+                claude=claude,
+                travel_service=ConfiguredTravelService(directories=directories),
+            )
+        )
+    )
     registry = WorkHandlerRegistry(
         handlers=(
             *analysis_registry.handlers,
@@ -433,6 +447,7 @@ async def _managed_owned_worker_pool(
             *travel_registry.handlers,
             *build_travel_data_worker_registry(TravelDataManager(directories)).handlers,
             *maintenance.handlers,
+            *route_backfill_registry.handlers,
         )
     )
     manager = current_resource_manager()
@@ -495,7 +510,12 @@ async def _managed_owned_worker_pool(
             )
         ),
         build_dataset_setup_logical_registry(database, engine),
-        build_cpu_work_stage_registry(database, maintenance),
+        build_cpu_work_stage_registry(
+            database,
+            WorkHandlerRegistry(
+                handlers=(*maintenance.handlers, *route_backfill_registry.handlers)
+            ),
+        ),
     )
     stages = StageHandlerRegistry(
         adapters=tuple(

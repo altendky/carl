@@ -180,6 +180,7 @@ async def test_work_runtime_starts_and_cancels_cleanly(tmp_path: Path) -> None:
             ("carl", "travel", "refresh_listing"),
             ("carl", "travel", "setup_data"),
             ("carl", "travel", "maintain_data"),
+            ("carl", "travel", "workspace_route_backfill"),
         }
         assert {
             capability.payload_schema_version

@@ -52,7 +52,9 @@ class ProjectionRevisionSummary(StrictModel):
 class ReviewBatchRouteSummary(StrictModel):
     """Browsing metrics; the frozen batch item retains full route provenance."""
 
-    status: Literal["ready", "unavailable"]
+    status: Literal["ready", "unavailable", "missing"] = Field(
+        description="missing: no current retained estimate for the current origin and listing location; request_workspace_route_refresh can queue one."
+    )
     distance_meters: float | None = Field(default=None, exclude_if=lambda value: value is None)
     duration_seconds: float | None = Field(default=None, exclude_if=lambda value: value is None)
     unavailable_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -126,10 +128,15 @@ class ReviewBatchPage(StrictModel):
     travel_estimate_missing_count: int = Field(
         default=0,
         ge=0,
-        description="Missing or expired routes among scanned status/price-matching candidates before review-state and claim filtering, including zero; can include reviewed or claimed listings. Not a workspace-wide total or eligible-item count.",
+        description="Missing or expired routes that a strict travel filter (include_unknown=false) excluded among scanned status/price-matching candidates before review-state and claim filtering, including zero; can include reviewed or claimed listings. Always zero with include_unknown=true; see travel_estimate_included_unknown_count. Not a workspace-wide total or eligible-item count.",
     )
     travel_estimate_unavailable_count: int = Field(
         default=0, ge=0, exclude_if=lambda value: not value
+    )
+    travel_estimate_included_unknown_count: int = Field(
+        default=0,
+        ge=0,
+        description="Batch items without a ready route that an active travel filter admitted only through include_unknown=true, including zero; the distance/duration filter did not judge them.",
     )
     route_refresh_required: bool = Field(default=False, exclude_if=lambda value: not value)
     travel_refresh_hint: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -321,7 +328,9 @@ def _bounded_value(value: JsonValue, byte_limit: int) -> tuple[JsonValue, bool]:
     return None, True
 
 
-def _item_summary(item: ReviewBatchItem, *, minimal: bool = False) -> ReviewBatchItemSummary:
+def _item_summary(
+    item: ReviewBatchItem, *, travel_included: bool, minimal: bool = False
+) -> ReviewBatchItemSummary:
     projection = item.projection
     values: dict[str, JsonValue] = {}
     truncated: list[ScalarFieldName] = []
@@ -363,7 +372,7 @@ def _item_summary(item: ReviewBatchItem, *, minimal: bool = False) -> ReviewBatc
             analysis_available=bool(projection.analyses) or projection.analyses_truncated,
             warning_count=len(projection.warnings),
             route_estimate=(
-                None
+                (ReviewBatchRouteSummary(status="missing") if travel_included else None)
                 if projection.route_estimate is None
                 else ReviewBatchRouteSummary(
                     status=projection.route_estimate.status,
@@ -422,6 +431,7 @@ def _build_page(
                 scan_stop_reason=batch.scan_stop_reason,
                 travel_estimate_missing_count=batch.travel_estimate_missing_count,
                 travel_estimate_unavailable_count=batch.travel_estimate_unavailable_count,
+                travel_estimate_included_unknown_count=batch.travel_estimate_included_unknown_count,
                 route_refresh_required=batch.route_refresh_required,
                 travel_refresh_hint=batch.travel_refresh_hint,
                 travel_refresh_listing_identifiers=batch.travel_refresh_listing_identifiers,
@@ -435,11 +445,11 @@ def _build_page(
 
     items: tuple[ReviewBatchItemSummary, ...] = ()
     for item in batch.items[offset : offset + limit]:
-        candidate = _item_summary(item)
+        candidate = _item_summary(item, travel_included=batch.travel_included)
         if response_size(page((*items, candidate))) > byte_budget:
             if items:
                 break
-            candidate = _item_summary(item, minimal=True)
+            candidate = _item_summary(item, travel_included=batch.travel_included, minimal=True)
             if response_size(page((candidate,))) > byte_budget:
                 raise ValueError(
                     "Review batch item identity and claim metadata exceed the response byte budget"
