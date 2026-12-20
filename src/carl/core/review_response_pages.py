@@ -125,6 +125,12 @@ class ReviewBatchPage(StrictModel):
     scan_stop_reason: Literal["batch_full", "scan_limit", "exhausted"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    concurrently_claimed_count: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description="Scanned candidates another reviewer claimed while this batch was being acquired, even after retries; they are omitted from items. Continue with the workspace cursor.",
+    )
     travel_estimate_missing_count: int = Field(
         default=0,
         ge=0,
@@ -429,6 +435,7 @@ def _build_page(
                 scanned_page_count=batch.scanned_page_count,
                 workspace_has_more=batch.next_cursor is not None,
                 scan_stop_reason=batch.scan_stop_reason,
+                concurrently_claimed_count=batch.concurrently_claimed_count,
                 travel_estimate_missing_count=batch.travel_estimate_missing_count,
                 travel_estimate_unavailable_count=batch.travel_estimate_unavailable_count,
                 travel_estimate_included_unknown_count=batch.travel_estimate_included_unknown_count,

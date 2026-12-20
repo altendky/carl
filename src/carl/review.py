@@ -434,7 +434,7 @@ from carl.io.provenance import (
     source_tree_sha256_async,
 )
 from carl.io.review_retractions import revert_workspace_bulk_review as publish_bulk_review_reversion
-from carl.io.sqlite import Database
+from carl.io.sqlite import ConcurrentReviewClaimsError, Database
 from carl.io.travel_data import TravelDataManager
 from carl.marketplace_listing import ebay_observations, read_ebay_listing
 from carl.marketplace_projection import (
@@ -449,6 +449,9 @@ from carl.marketplace_projection import (
     scope_contains_ebay,
 )
 from carl.refresh_recovery import retry_refresh_finalization, retry_refresh_item_failures
+
+# Concurrent reviewers scanning the same workspace rescan instead of losing their batch.
+_ACQUIRE_CONCURRENT_CLAIM_ATTEMPTS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -954,8 +957,8 @@ class ReviewApplication:
             code_provenance=code_provenance,
             source_tree_sha256=source_tree_sha256,
             capabilities=(
-                ServerCapability(identity=("carl", "mcp", "instructions"), version=72),
-                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=55),
+                ServerCapability(identity=("carl", "mcp", "instructions"), version=73),
+                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=56),
                 ServerCapability(
                     identity=("carl", "facebook", "price_partition_search_only"), version=1
                 ),
@@ -4091,32 +4094,74 @@ class ReviewApplication:
 
         started_utc_ns = self.utc_now_ns()
         started_monotonic_ns = self.monotonic_ns()
-        candidate = await self._build_review_batch_candidate(
-            request, created_at_utc_ns=started_utc_ns
-        )
         provenance = await self._code_provenance()
-        ended_utc_ns = self.utc_now_ns()
-        try:
-            acquisition = await self.database.publish_acquired_review_batch(
-                candidate_batch=candidate,
-                claim_token=self.new_identifier(),
-                owner_identifier=request.owner_identifier,
-                utc_now_ns=self.utc_now_ns,
-                lease_duration_ns=request.lease_duration_seconds * 1_000_000_000,
-                action=action,
-                request_identifier=request.request_identifier,
-                request_sha256=request_sha256,
-                component=build_review_workspace_component_registry().require(ACQUIRE_REVIEW_BATCH),
-                operation_identifier=self.new_identifier(),
-                provenance=provenance,
-                invocation=process_invocation(),
-                started_at_utc=_utc_text(started_utc_ns),
-                ended_at_utc=_utc_text(ended_utc_ns),
-                duration_ns=max(0, self.monotonic_ns() - started_monotonic_ns),
+        attempts = _ACQUIRE_CONCURRENT_CLAIM_ATTEMPTS
+        for attempt in range(attempts):
+            # A rescan skips listings other owners claimed meanwhile; only the
+            # final attempt publishes a batch that omits concurrently claimed items.
+            candidate = await self._build_review_batch_candidate(
+                request, created_at_utc_ns=started_utc_ns
             )
+            ended_utc_ns = self.utc_now_ns()
+            try:
+                acquisition = await self.database.publish_acquired_review_batch(
+                    candidate_batch=candidate,
+                    claim_token=self.new_identifier(),
+                    owner_identifier=request.owner_identifier,
+                    utc_now_ns=self.utc_now_ns,
+                    lease_duration_ns=request.lease_duration_seconds * 1_000_000_000,
+                    action=action,
+                    request_identifier=request.request_identifier,
+                    request_sha256=request_sha256,
+                    component=build_review_workspace_component_registry().require(
+                        ACQUIRE_REVIEW_BATCH
+                    ),
+                    operation_identifier=self.new_identifier(),
+                    provenance=provenance,
+                    invocation=process_invocation(),
+                    started_at_utc=_utc_text(started_utc_ns),
+                    ended_at_utc=_utc_text(ended_utc_ns),
+                    duration_ns=max(0, self.monotonic_ns() - started_monotonic_ns),
+                    fail_on_concurrent_claims=attempt < attempts - 1,
+                    restricted_batch=lambda batch: self._batch_with_item_travel_summary(
+                        batch, request.travel
+                    ),
+                )
+            except ConcurrentReviewClaimsError:
+                continue
+            except ValueError as error:
+                raise ReviewInputError(str(error)) from error
             return _review_acquisition_response(acquisition, compact=request.compact)
-        except ValueError as error:
-            raise ReviewInputError(str(error)) from error
+        raise AssertionError("The final acquisition attempt publishes unconditionally")
+
+    def _batch_with_item_travel_summary(
+        self, batch: ReviewBatch, travel: TravelFilters
+    ) -> ReviewBatch:
+        """Recompute item-derived route summaries after items are omitted."""
+        inclusions = tuple(
+            inclusion
+            for item in batch.items
+            if (
+                inclusion := travel_filter_estimate_inclusion(
+                    item.projection.route_estimate, travel
+                )
+            )
+            is not None
+        )
+        missing = sum(inclusion == "missing" for inclusion in inclusions)
+        return batch.model_copy(
+            update={
+                "travel_estimate_included_unknown_count": len(inclusions),
+                "route_refresh_required": batch.travel_estimate_missing_count > 0 or missing > 0,
+                "travel_refresh_hint": travel_filter_refresh_hint(
+                    missing_count=batch.travel_estimate_missing_count,
+                    unavailable_count=batch.travel_estimate_unavailable_count,
+                    routing_configured=self.travel_service is not None,
+                    included_unknown_count=len(inclusions),
+                    included_missing_count=missing,
+                ),
+            }
+        )
 
     async def renew_review_claim(self, request: RenewReviewClaimRequest) -> ReviewClaimLease:
         """Extend one active claim without changing its ownership or membership."""

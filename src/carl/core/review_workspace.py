@@ -872,6 +872,12 @@ class ReviewBatch(StrictModel):
         description="More workspace candidates remain; continue with next_cursor even when this batch is empty.",
     )
     scan_stop_reason: Literal["batch_full", "scan_limit", "exhausted"] | None = None
+    concurrently_claimed_count: int = Field(
+        default=0,
+        ge=0,
+        le=100,
+        description="Scanned candidates another reviewer claimed while this batch was being acquired, even after retries; they are omitted from items. Continue with the workspace cursor.",
+    )
     travel_estimate_missing_count: int = Field(
         default=0,
         ge=0,

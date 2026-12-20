@@ -475,6 +475,9 @@ filter admitted only through include_unknown=true; missing ones set route_refres
 batch was built with travel, each item summary's route_estimate is present with status ready,
 unavailable, or missing. request_workspace_route_refresh include_expired=false queues only
 listings with no retained estimate.
+acquire_review_batch rescans when another reviewer claims scanned candidates first; if some are
+still lost, concurrently_claimed_count reports them (the batch may be empty with
+scan_stop_reason batch_full) and the workspace cursor continues past them.
 Status, scalar fields, a coherent
 gallery, analyses, and membership select evidence independently and can have different ages;
 the boundary does not imply that their sources were observed together. Re-extraction does not

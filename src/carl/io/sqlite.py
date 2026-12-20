@@ -1202,6 +1202,14 @@ class LeaseLostError(RuntimeError):
     """A worker no longer owns an active lease for a work item."""
 
 
+class ConcurrentReviewClaimsError(Exception):
+    """Another owner claimed scanned batch candidates; nothing was published."""
+
+    def __init__(self, claimed_count: int):
+        super().__init__(f"{claimed_count} batch candidate(s) were claimed concurrently")
+        self.claimed_count = claimed_count
+
+
 class _StageAdmissionDeferred(Exception):
     def __init__(self, result: StageClaimResult):
         super().__init__("Stage admission is not currently available")
@@ -11999,8 +12007,16 @@ class Database:
         started_at_utc: str,
         ended_at_utc: str,
         duration_ns: int,
+        fail_on_concurrent_claims: bool = False,
+        restricted_batch: Callable[[ReviewBatch], ReviewBatch] | None = None,
     ) -> ReviewBatchAcquisition:
-        """Atomically publish a batch containing only listings this caller claimed."""
+        """Atomically publish a batch containing only listings this caller claimed.
+
+        With fail_on_concurrent_claims, raise ConcurrentReviewClaimsError and publish
+        nothing when another owner claimed a candidate since the scan, so the caller
+        can rescan. Otherwise omit those listings, count them, and apply
+        restricted_batch to recompute item-derived summaries.
+        """
 
         if lease_duration_ns <= 0:
             raise ValueError("Review claim duration must be positive")
@@ -12044,15 +12060,22 @@ class Database:
                     ),
                 )
                 active_identifiers = {_text(row[0]) async for row in cursor}
-            batch = candidate_batch.model_copy(
-                update={
-                    "items": tuple(
-                        item
-                        for item in candidate_batch.items
-                        if item.projection.listing_identifier not in active_identifiers
-                    )
-                }
-            )
+            if active_identifiers and fail_on_concurrent_claims:
+                raise ConcurrentReviewClaimsError(len(active_identifiers))
+            batch = candidate_batch
+            if active_identifiers:
+                batch = candidate_batch.model_copy(
+                    update={
+                        "items": tuple(
+                            item
+                            for item in candidate_batch.items
+                            if item.projection.listing_identifier not in active_identifiers
+                        ),
+                        "concurrently_claimed_count": len(active_identifiers),
+                    }
+                )
+                if restricted_batch is not None:
+                    batch = restricted_batch(batch)
             lease = (
                 None
                 if not batch.items

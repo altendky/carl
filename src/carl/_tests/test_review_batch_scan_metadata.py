@@ -339,3 +339,52 @@ async def test_unfiltered_travel_reports_missing_status_without_requiring_refres
             else item.projection.route_estimate.status
             for item in batch.items
         } == ({"missing"} if include_travel else {None})
+
+
+@pytest.mark.parametrize("attempts", (1, 3))
+async def test_concurrent_claims_during_acquire_rescan_or_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attempts: int
+) -> None:
+    import carl.review
+
+    monkeypatch.setattr(carl.review, "_ACQUIRE_CONCURRENT_CLAIM_ATTEMPTS", attempts)
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        app = ReviewApplication(database, tmp_path, code_provenance=_provenance_async)
+        workspace = await _workspace(app, 1)
+        original = ReviewApplication._build_review_batch_candidate
+        interfered = False
+
+        async def build(
+            self: ReviewApplication, request: AcquireReviewBatchRequest, *, created_at_utc_ns: int
+        ) -> object:
+            nonlocal interfered
+            batch = await original(self, request, created_at_utc_ns=created_at_utc_ns)
+            if request.owner_identifier == "first" and not interfered:
+                # Another reviewer claims one scanned candidate before this one publishes.
+                interfered = True
+                other = await self.acquire_review_batch(
+                    AcquireReviewBatchRequest(
+                        workspace_record_identifier=workspace.record_identifier,
+                        request_identifier="other",
+                        owner_identifier="other",
+                        page_size=1,
+                    )
+                )
+                assert isinstance(other, ReviewBatchAcquisition) and other.lease is not None
+            return batch
+
+        monkeypatch.setattr(ReviewApplication, "_build_review_batch_candidate", build)
+        response = await app.acquire_review_batch(
+            AcquireReviewBatchRequest(
+                workspace_record_identifier=workspace.record_identifier,
+                request_identifier="first",
+                owner_identifier="first",
+                page_size=2,
+                compact=True,
+            )
+        )
+        assert isinstance(response, PagedReviewBatchAcquisition)
+        assert interfered
+        assert response.batch.total_items == 1
+        assert response.lease is not None
+        assert response.batch.concurrently_claimed_count == (1 if attempts == 1 else 0)

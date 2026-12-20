@@ -1293,6 +1293,14 @@
               "default": null,
               "title": "Scan Stop Reason"
             },
+            "concurrently_claimed_count": {
+              "default": 0,
+              "description": "Scanned candidates another reviewer claimed while this batch was being acquired, even after retries; they are omitted from items. Continue with the workspace cursor.",
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Concurrently Claimed Count",
+              "type": "integer"
+            },
             "travel_estimate_missing_count": {
               "default": 0,
               "description": "Missing or expired routes that a strict travel filter (include_unknown=false) excluded among scanned status/price-matching candidates before review-state and claim filtering; can include reviewed or claimed listings. Always zero with include_unknown=true; see travel_estimate_included_unknown_count. Not a workspace-wide total or eligible-item count.",
@@ -1617,6 +1625,13 @@
               ],
               "default": null,
               "title": "Scan Stop Reason"
+            },
+            "concurrently_claimed_count": {
+              "default": 0,
+              "description": "Scanned candidates another reviewer claimed while this batch was being acquired, even after retries; they are omitted from items. Continue with the workspace cursor.",
+              "minimum": 0,
+              "title": "Concurrently Claimed Count",
+              "type": "integer"
             },
             "travel_estimate_missing_count": {
               "default": 0,
@@ -13993,6 +14008,14 @@
               "default": null,
               "title": "Scan Stop Reason"
             },
+            "concurrently_claimed_count": {
+              "default": 0,
+              "description": "Scanned candidates another reviewer claimed while this batch was being acquired, even after retries; they are omitted from items. Continue with the workspace cursor.",
+              "maximum": 100,
+              "minimum": 0,
+              "title": "Concurrently Claimed Count",
+              "type": "integer"
+            },
             "travel_estimate_missing_count": {
               "default": 0,
               "description": "Missing or expired routes that a strict travel filter (include_unknown=false) excluded among scanned status/price-matching candidates before review-state and claim filtering; can include reviewed or claimed listings. Always zero with include_unknown=true; see travel_estimate_included_unknown_count. Not a workspace-wide total or eligible-item count.",
@@ -17110,6 +17133,13 @@
               ],
               "default": null,
               "title": "Scan Stop Reason"
+            },
+            "concurrently_claimed_count": {
+              "default": 0,
+              "description": "Scanned candidates another reviewer claimed while this batch was being acquired, even after retries; they are omitted from items. Continue with the workspace cursor.",
+              "minimum": 0,
+              "title": "Concurrently Claimed Count",
+              "type": "integer"
             },
             "travel_estimate_missing_count": {
               "default": 0,
