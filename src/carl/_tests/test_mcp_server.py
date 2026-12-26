@@ -121,6 +121,7 @@ EXPECTED_TOOLS = {
     "set_workspace_default_product_guide",
     "record_listing_reviews",
     "record_workspace_bulk_review",
+    "revert_workspace_bulk_review",
     "release_review_claim",
     "retry_image_failures",
     "retry_item_failures",
@@ -134,6 +135,7 @@ EXPECTED_TOOLS = {
     "wait_for_workspace_work",
     "get_selection_snapshot",
     "request_listing_route_refresh",
+    "request_workspace_route_refresh",
 }
 
 
@@ -583,6 +585,16 @@ async def test_mcp_tool_discovery_and_empty_guide_listing(tmp_path: Path) -> Non
                 },
             )
             assert item_recovery.is_error
+            bulk_reversion = await call_json(
+                "revert_workspace_bulk_review",
+                {
+                    "request": {
+                        "request_identifier": "revert-missing",
+                        "operation_identifier": "missing",
+                    }
+                },
+            )
+            assert bulk_reversion.is_error
             assert isinstance(item_recovery.content[0], TextContent)
             assert "exact Facebook or eBay refresh work ID" in item_recovery.content[0].text
             finalization_recovery = await call_json(
@@ -630,10 +642,10 @@ async def test_mcp_tool_discovery_and_empty_guide_listing(tmp_path: Path) -> Non
                 "request_identifier",
                 "workspace_record_identifier",
                 "batch_record_identifier",
-                "claim_token",
-                "claim_owner_identifier",
                 "reviews",
             } <= set(record_reviews_request["required"])
+            assert "claim_token" not in record_reviews_request["required"]
+            assert "claim_owner_identifier" not in record_reviews_request["required"]
             bulk_review_request = tools_by_name["record_workspace_bulk_review"].input_schema[
                 "$defs"
             ]["RecordWorkspaceBulkReviewRequest"]
@@ -704,16 +716,18 @@ async def test_mcp_tool_discovery_and_empty_guide_listing(tmp_path: Path) -> Non
             assert capability_versions[("carl", "facebook", "search_run_membership")] == 1
             assert capability_versions[("carl", "facebook", "analysis_batch")] == 6
             assert capability_versions[("carl", "review", "provenance_summary")] == 1
-            assert capability_versions[("carl", "mcp", "instructions")] == 67
+            assert capability_versions[("carl", "mcp", "instructions")] == 73
             assert capability_versions[("carl", "facebook", "price_partition_search_only")] == 1
             assert capability_versions[("carl", "facebook", "analysis_timeout_retry")] == 1
-            assert capability_versions[("carl", "mcp", "tool_contracts")] == 50
+            assert capability_versions[("carl", "mcp", "tool_contracts")] == 56
             assert capability_versions[("carl", "mcp", "response_pages")] == 4
             assert capability_versions[("carl", "marketplace", "search_pipeline")] == 1
             assert capability_versions[("carl", "review", "workspace_work")] == 4
             assert capability_versions[("carl", "review", "composed_projection")] == 9
-            assert capability_versions[("carl", "review", "workspace")] == 10
-            assert capability_versions[("carl", "review", "workspace_bulk_review")] == 4
+            assert capability_versions[("carl", "review", "workspace")] == 12
+            assert capability_versions[("carl", "review", "workspace_bulk_review")] == 6
+            assert capability_versions[("carl", "travel", "workspace_route_refresh")] == 2
+            assert capability_versions[("carl", "review", "revert_workspace_bulk_review")] == 1
             assert capability_versions[("carl", "review", "workspace_product_guides")] == 1
             assert capability_versions[("carl", "review", "product_guides")] == 1
             assert capability_versions[("carl", "review", "workspace_search_tracks")] == 8
@@ -1475,12 +1489,22 @@ async def test_mcp_tool_discovery_and_empty_guide_listing(tmp_path: Path) -> Non
                 "request_listing_route_refresh",
                 {"request": {"request_identifier": "route-smoke", "listing_identifier": "123"}},
             )
+            missing_workspace_route_refresh = await call_json(
+                "request_workspace_route_refresh",
+                {
+                    "request": {
+                        "request_identifier": "workspace-route-smoke",
+                        "workspace_record_identifier": "missing-workspace",
+                    }
+                },
+            )
             for domain_error in (
                 missing_analysis,
                 missing_image,
                 requested_batch,
                 missing_route,
                 missing_route_refresh,
+                missing_workspace_route_refresh,
             ):
                 assert domain_error.is_error
                 assert isinstance(domain_error.content[0], TextContent)
@@ -1522,7 +1546,8 @@ async def test_mcp_tool_discovery_and_empty_guide_listing(tmp_path: Path) -> Non
                 "activate_travel_dataset", {"provider": "geonames", "dataset_identifier": "missing"}
             )
             assert missing_dataset.is_error
-            assert "carl travel setup geonames" in missing_dataset.content[0].text
+            assert "remains queued" in missing_dataset.content[0].text
+            assert "carl work" in missing_dataset.content[0].text
             for tool_name, arguments in (
                 ("cancel_work", {"work_identifier": "missing-work", "reason": "Stop"}),
                 (
@@ -1616,33 +1641,37 @@ async def test_mcp_runtime_does_not_start_queue_workers(
 
 
 @pytest.mark.anyio
-async def test_mcp_runtime_is_available_while_database_migration_runs(
+async def test_mcp_runtime_validates_without_migrating_while_transport_is_available(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     database_path = tmp_path / "carl.sqlite3"
     async with Database.managed(database_path, initialize=True):
         pass
-    migration_started = anyio.Event()
-    release_migration = anyio.Event()
-    migration_completed = anyio.Event()
-    migrate = Database.migrate
+    validation_started = anyio.Event()
+    release_validation = anyio.Event()
+    validation_completed = anyio.Event()
+    validate = Database.validate_schema
 
-    async def slow_migration(self: Database) -> None:
-        migration_started.set()
-        await release_migration.wait()
-        await migrate(self)
-        migration_completed.set()
+    async def forbidden_migration(self: Database) -> None:
+        raise AssertionError("A request client migrated the database")
 
-    monkeypatch.setattr(Database, "migrate", slow_migration)
+    async def slow_validation(self: Database) -> None:
+        validation_started.set()
+        await release_validation.wait()
+        await validate(self)
+        validation_completed.set()
+
+    monkeypatch.setattr(Database, "migrate", forbidden_migration)
+    monkeypatch.setattr(Database, "validate_schema", slow_validation)
     with anyio.fail_after(2):
         async with managed_mcp_runtime(
             database_path, Path(__file__).resolve().parents[3]
         ) as runtime:
-            await migration_started.wait()
+            await validation_started.wait()
             assert runtime.server is not None
-            assert not migration_completed.is_set()
-            release_migration.set()
-            await migration_completed.wait()
+            assert not validation_completed.is_set()
+            release_validation.set()
+            await validation_completed.wait()
 
 
 @pytest.mark.anyio

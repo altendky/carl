@@ -339,7 +339,7 @@ async def test_compact_acquisition_replays_and_retains_full_review_batch(
             item.listing_identifier for item in projections
         )
         assert acquired.batch.total_items == item_count
-        assert acquired.batch.returned_items <= 5
+        assert 1 <= acquired.batch.returned_items <= min(item_count, 10)
         assert acquired.response_bytes <= acquired.response_byte_budget == 9_000
         stored = await application.get_review_batch(acquired.batch.record_identifier)
         assert len(stored.items) == item_count

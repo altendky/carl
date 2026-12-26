@@ -1,7 +1,8 @@
 """Command-line interface for the initial Carl vertical slice."""
 
 import sys
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from decimal import Decimal
 from getpass import getpass
@@ -16,7 +17,6 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 from rich.console import Console
 from rich.live import Live
 
-from carl.app import extract_acquisition
 from carl.benchmark_cli import benchmark_app
 from carl.core.activity import ActivitySnapshot
 from carl.core.composed_projection import (
@@ -49,6 +49,7 @@ from carl.core.facebook_search import (
 from carl.core.facebook_work import (
     CollectItemPayload,
     CreateSearchRequest,
+    ExtractItemPayload,
     FacebookSearchRequest,
     SearchDistanceUnit,
     SearchFacebookLocation,
@@ -56,6 +57,7 @@ from carl.core.facebook_work import (
     SearchRadius,
     SearchRunListingCandidates,
     collect_item_work,
+    extract_item_work,
     plan_item_page_followups,
 )
 from carl.core.fair_scheduling import SchedulingContext, SchedulingServiceClass
@@ -74,6 +76,7 @@ from carl.core.item_analysis import (
 from carl.core.json import encode_json
 from carl.core.models import Header, JsonValue, NamedOutput, RecordDraft
 from carl.core.refresh_recovery import RetryItemFailuresRequest
+from carl.core.resources import ResourceRequest
 from carl.core.routing import BatchItemNetworkProvider, ItemNetworkProvider, NetworkProvider
 from carl.core.work import WorkRequester, WorkState
 from carl.facebook_analysis_workers import (
@@ -88,12 +91,12 @@ from carl.facebook_image_workers import (
     build_image_component_registry,
 )
 from carl.facebook_workers import (
+    EXTRACT_FACEBOOK,
     PLAN_FACEBOOK_ITEM_PAGE_FOLLOWUPS,
     build_component_registry,
 )
 from carl.io.activity import activity_dashboard
 from carl.io.browser_identity import brave_navigation_headers
-from carl.io.claude import ClaudeCli
 from carl.io.configuration import (
     ConfigurationFailure,
     import_mullvad_configuration_archive,
@@ -103,6 +106,7 @@ from carl.io.configuration import (
 from carl.io.configuration import (
     configure_decodo_credential as store_decodo_credential,
 )
+from carl.io.execution_owner import execution_owner_active
 from carl.io.httpx import AcquisitionFailure
 from carl.io.image_files import ImageFileStore
 from carl.io.image_migration import (
@@ -110,15 +114,17 @@ from carl.io.image_migration import (
     build_image_migration_component_registry,
     externalize_saved_images,
 )
+from carl.io.local_resources import local_execution_resources
 from carl.io.paths import user_directories
 from carl.io.processes import database_process_snapshot
 from carl.io.provenance import collect_code_provenance_async, process_invocation
+from carl.io.resource_permits import current_resource_manager
 from carl.io.route_cutover import cutover_route_overrides as perform_route_cutover
 from carl.io.sqlite import Database
 from carl.mcp_server import serve_stdio
 from carl.review import ReviewApplication
 from carl.travel_cli import travel_app
-from carl.work_runtime import managed_worker_pool, prepare_worker_constraints, work_forever
+from carl.work_runtime import managed_worker_pool, work_forever
 
 app = App(name="carl", help="Preserve web evidence and derived information")
 app.command(travel_app)
@@ -177,7 +183,7 @@ def get_composed_listing(
     """Compose one listing from retained evidence without network access."""
 
     async def perform() -> dict[str, JsonValue]:
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             application = ReviewApplication(
                 database=evidence_database,
                 repository_root=_repository_root(),
@@ -217,7 +223,7 @@ def list_composed_search(
     """List an on-demand search projection, available-only by default."""
 
     async def perform() -> dict[str, JsonValue]:
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             application = ReviewApplication(
                 database=evidence_database,
                 repository_root=_repository_root(),
@@ -253,7 +259,7 @@ def retry_image_failures(
     """Requeue terminal image work for one exact search run or refresh."""
 
     async def perform() -> dict[str, JsonValue]:
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             application = ReviewApplication(
                 database=evidence_database,
                 repository_root=_repository_root(),
@@ -278,7 +284,7 @@ def retry_item_failures(
     """Retry transient item failures from one settled refresh without repeating its search."""
 
     async def perform() -> dict[str, JsonValue]:
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             application = ReviewApplication(evidence_database, _repository_root())
             result = await application.retry_item_failures(
                 RetryItemFailuresRequest(
@@ -334,13 +340,6 @@ def _print_work_result(result: dict[str, JsonValue]) -> None:
         raise SystemExit(1)
 
 
-async def _activate_facebook_page_network_policy(
-    evidence_database: Database, network_path: tuple[str, ...]
-) -> None:
-    """Apply timing retirement before the compatibility CLI enqueues acquisition."""
-    await prepare_worker_constraints(evidence_database, _repository_root())
-
-
 @app.command
 def locations() -> None:
     """Show Carl's per-user configuration, data, cache, state, and runtime locations."""
@@ -352,6 +351,7 @@ def locations() -> None:
             "database_file": str(directories.database_file),
             "image_directory": str(directories.image_directory),
             "mcp_error_log_file": str(directories.mcp_error_log_file),
+            "worker_error_log_file": str(directories.worker_error_log_file),
             "data_directory": str(directories.data),
             "cache_directory": str(directories.cache),
             "state_directory": str(directories.state),
@@ -399,7 +399,7 @@ def monitor(
         )
 
     async def perform() -> None:
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=work) as evidence_database:
 
             async def display() -> None:
                 initial = await snapshot(evidence_database)
@@ -426,7 +426,13 @@ def monitor(
                 await display()
 
     with suppress(KeyboardInterrupt):
-        anyio.run(perform, backend="trio")
+        # Interrupt at an async checkpoint: Pydantic's synchronous serializer
+        # can otherwise wrap KeyboardInterrupt as an ordinary handler failure.
+        anyio.run(
+            perform,
+            backend="trio",
+            backend_options={"restrict_keyboard_interrupt_to_checkpoints": True},
+        )
 
 
 @app.command
@@ -478,6 +484,16 @@ def init(*, database: Path = _DEFAULT_DATABASE) -> None:
     _print_json({"database": str(database), "state": "initialized"})
 
 
+@asynccontextmanager
+async def _exclusive_maintenance_database(path: Path) -> AsyncIterator[Database]:
+    async with Database.managed(path) as database:
+        manager = current_resource_manager()
+        assert manager is not None
+        with manager.acquire_active_pool() as owner:
+            async with local_execution_resources((ResourceRequest(name="cpu"),), owner):
+                yield database
+
+
 @app.command
 def migrate_image_files(*, database: Path = _DEFAULT_DATABASE) -> None:
     """Move validated image bytes from SQLite into content-addressed files."""
@@ -488,7 +504,7 @@ def migrate_image_files(*, database: Path = _DEFAULT_DATABASE) -> None:
         started_at_utc = _utc_text(time_ns())
         started_monotonic_ns = perf_counter_ns()
         component = build_image_migration_component_registry().require(MIGRATE_EXTERNAL_IMAGE_FILES)
-        async with Database.managed(database) as evidence_database:
+        async with _exclusive_maintenance_database(database) as evidence_database:
             await evidence_database.begin_operation(
                 operation_id=operation_identifier,
                 component=component,
@@ -559,41 +575,37 @@ async def _run_foreground_work(
     database: Database,
     identifiers: tuple[str, ...],
     *,
-    worker_count: int = 1,
-    claude: ClaudeCli | None = None,
     progress_label: str | None = None,
 ) -> list[dict[str, JsonValue]]:
-    """Drive only selected queue work through the common stage runtime."""
+    """Wait for queued work handled by the independently running execution worker."""
 
     selected = tuple(dict.fromkeys(identifiers))
     finished = failed = 0
     for offset in range(0, len(selected), 1000):
         batch = selected[offset : offset + 1000]
         remaining = set(batch)
-        async with managed_worker_pool(
-            database,
-            _repository_root(),
-            eligible_identifiers=batch,
-            claude=claude,
-            worker_count=worker_count,
-        ):
-            while remaining:
-                for identifier in tuple(remaining):
-                    state = await database.work_state(identifier)
-                    if state in {WorkState.PENDING, WorkState.LEASED, WorkState.CANCELLING}:
-                        continue
-                    remaining.remove(identifier)
-                    finished += 1
-                    failed += state is not WorkState.COMPLETED
-                    if progress_label is not None and finished % 100 == 0:
-                        print(
-                            f"{progress_label}: {finished}/{len(selected)} "
-                            f"finished, {failed} failed",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                if remaining:
-                    await anyio.sleep(0.1)
+        while remaining:
+            current = tuple(identifier for identifier in batch if identifier in remaining)
+            states = await database.work_states(current)
+            for identifier, state in zip(current, states, strict=True):
+                if state in {WorkState.PENDING, WorkState.LEASED, WorkState.CANCELLING}:
+                    continue
+                remaining.remove(identifier)
+                finished += 1
+                failed += state is not WorkState.COMPLETED
+                if progress_label is not None and finished % 100 == 0:
+                    print(
+                        f"{progress_label}: {finished}/{len(selected)} finished, {failed} failed",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if remaining:
+                if not execution_owner_active(database.path):
+                    raise RuntimeError(
+                        "Work remains queued. Start the execution worker with "
+                        f"`carl work --database {database.path}` and retry this command."
+                    )
+                await anyio.sleep(0.25)
     return [await database.work(identifier) for identifier in identifiers]
 
 
@@ -629,8 +641,9 @@ def collect(
             ),
         )
         collection_identifier = _identifier()
-        async with Database.managed(database, initialize=True) as evidence_database:
-            await _activate_facebook_page_network_policy(evidence_database, network_path)
+        async with Database.managed(
+            database, initialize=True, allow_migration=False
+        ) as evidence_database:
             enqueued = await evidence_database.enqueue_work(
                 collect_item_work(
                     identifier=collection_identifier,
@@ -695,7 +708,7 @@ def collect_search_items(
             raise ValueError("The maximum item count must be positive")
         network_path = (network_provider.value, "personal", network_route)
         scheduling_root_identifier = _identifier()
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             search_runs: list[SearchRunListingCandidates] = []
             for search_run_record_identifier in search_run_record_identifiers:
                 kind, _, search_run = await evidence_database.get_record(
@@ -848,7 +861,6 @@ def collect_search_items(
                 brave_navigation_headers,
                 abandon_on_cancel=True,
             )
-            await _activate_facebook_page_network_policy(evidence_database, network_path)
             collection_identifiers: list[str] = []
             for decision in collection_decisions:
                 payload = CollectItemPayload(
@@ -994,7 +1006,7 @@ def cutover_route_overrides(database: Path = _DEFAULT_DATABASE) -> None:
         }
         if not replacements:
             return {"revised_work_count": 0, "revised_track_count": 0}
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             return await perform_route_cutover(evidence_database, _repository_root(), replacements)
 
     _print_json(anyio.run(perform, backend="trio"))
@@ -1025,7 +1037,7 @@ def collect_images(
             selected_route,
         )
         scheduling_root_identifier = _identifier()
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             listing_ids: list[str] = []
             for search_run_identifier in search_run_record_identifiers:
                 kind, _, run = await evidence_database.get_record(search_run_identifier)
@@ -1084,7 +1096,7 @@ def collect_images(
             resumed_results: list[dict[str, JsonValue]] = []
             if resumed_identifiers:
                 resumed_results = await _run_foreground_work(
-                    evidence_database, tuple(resumed_identifiers), worker_count=8
+                    evidence_database, tuple(resumed_identifiers)
                 )
             resumed_saved = sum(
                 result["state"] == WorkState.COMPLETED.value for result in resumed_results
@@ -1364,7 +1376,6 @@ def collect_images(
             collections = await _run_foreground_work(
                 evidence_database,
                 tuple(collection_identifiers),
-                worker_count=8,
                 progress_label="collect_image",
             )
             saved_count = sum(
@@ -1398,27 +1409,22 @@ def analyze_items(
     *listing_identifiers: str,
     product_guide: ProductGuideKind,
     maximum_items: int = 1,
-    worker_count: int = 1,
     model: str = "claude-sonnet-5-5",
     effort: ClaudeEffort = ClaudeEffort.MEDIUM,
     timeout_seconds: int = 150,
-    claude_executable: str = "claude",
     database: Path = _DEFAULT_DATABASE,
 ) -> None:
     """Identify and research a bounded set of fully saved Marketplace listings with Claude."""
 
     async def perform() -> dict[str, JsonValue]:
-        if maximum_items < 1 or worker_count < 1 or timeout_seconds < 1:
-            raise ValueError("Maximum items, worker count, and timeout must be positive")
-        if not claude_executable:
-            raise ValueError("Claude executable must be nonempty")
+        if maximum_items < 1 or timeout_seconds < 1:
+            raise ValueError("Maximum items and timeout must be positive")
         if not model or model != model.strip():
             raise ValueError("Claude model must be nonempty and trimmed")
         if any(not identifier.isdecimal() for identifier in listing_identifiers):
             raise ValueError("Listing IDs must be decimal strings")
-        claude = ClaudeCli(claude_executable)
         scheduling_root_identifier = _identifier()
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             guide_record_identifier = await _ensure_product_guide(
                 evidence_database, product_guide_definition(product_guide)
             )
@@ -1637,8 +1643,6 @@ def analyze_items(
             completed = await _run_foreground_work(
                 evidence_database,
                 tuple(work_identifiers),
-                worker_count=worker_count,
-                claude=claude,
             )
             failures = sum(work["state"] != WorkState.COMPLETED.value for work in completed)
             return {
@@ -1668,7 +1672,9 @@ def ebay_search(
     """Collect and extract a bounded eBay search traversal through a configured stack."""
 
     async def perform() -> dict[str, JsonValue]:
-        async with Database.managed(database, initialize=True) as evidence_database:
+        async with Database.managed(
+            database, initialize=True, allow_migration=False
+        ) as evidence_database:
             application = ReviewApplication(
                 database=evidence_database,
                 repository_root=_repository_root(),
@@ -1782,7 +1788,9 @@ def search(
             ),
             proton_route=proton_route,
         )
-        async with Database.managed(database, initialize=True) as evidence_database:
+        async with Database.managed(
+            database, initialize=True, allow_migration=False
+        ) as evidence_database:
             application = ReviewApplication(
                 database=evidence_database,
                 repository_root=_repository_root(),
@@ -1795,13 +1803,39 @@ def search(
 
 @app.command
 def extract(acquisition_record_id: str, *, database: Path = _DEFAULT_DATABASE) -> None:
-    """Rerun extraction from a saved acquisition."""
+    """Queue extraction of a saved acquisition and wait for its execution worker."""
 
-    async def perform() -> dict[str, object]:
-        async with Database.managed(database) as evidence_database:
-            return await extract_acquisition(evidence_database, acquisition_record_id)
+    async def perform() -> dict[str, JsonValue]:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
+            identifier = _identifier()
+            component = build_component_registry().require(EXTRACT_FACEBOOK)
+            enqueued = await evidence_database.enqueue_work(
+                extract_item_work(
+                    identifier=identifier,
+                    payload=ExtractItemPayload(acquisition_record_identifier=acquisition_record_id),
+                    extractor_identifier=EXTRACT_FACEBOOK.parts,
+                    extractor_schema_version=component.output_schema_version,
+                    not_before_utc_ns=0,
+                ),
+                WorkRequester(
+                    scheduling=SchedulingContext(
+                        root_request_identifier=identifier,
+                        service_class=SchedulingServiceClass.INTERACTIVE,
+                    ),
+                    request_identifier=_identifier(),
+                    kind=("carl", "cli", "extraction_request"),
+                    identifier=acquisition_record_id,
+                    context={"invocation": process_invocation()},
+                ),
+                event_identifier=_identifier(),
+                enqueued_at_utc_ns=time_ns(),
+            )
+            (work,) = await _run_foreground_work(
+                evidence_database, (enqueued.work_item_identifier,)
+            )
+            return work
 
-    _print_json(anyio.run(perform, backend="trio"))
+    _print_work_result(anyio.run(perform, backend="trio"))
 
 
 @app.command
@@ -1810,7 +1844,7 @@ def extract_image(acquisition_record_id: str, *, database: Path = _DEFAULT_DATAB
 
     async def perform() -> dict[str, JsonValue]:
         scheduling_root_identifier = _identifier()
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             kind, _, acquisition = await evidence_database.get_record(acquisition_record_id)
             if kind != ("carl", "http", "acquisition") or not isinstance(acquisition, dict):
                 raise ValueError("Input is not an HTTP acquisition record")
@@ -1852,7 +1886,7 @@ def operation(operation_id: str, *, database: Path = _DEFAULT_DATABASE) -> None:
     """Show an operation and its provenance."""
 
     async def perform() -> dict[str, object]:
-        async with Database.managed(database) as evidence_database:
+        async with Database.managed(database, allow_migration=False) as evidence_database:
             return await evidence_database.operation(operation_id)
 
     _print_json(anyio.run(perform, backend="trio"))
@@ -1870,7 +1904,13 @@ def work(*, database: Path = _DEFAULT_DATABASE) -> None:
     """Process Carl's durable work queue until interrupted."""
 
     with suppress(KeyboardInterrupt):
-        anyio.run(work_forever, database, _repository_root(), backend="trio")
+        anyio.run(
+            work_forever,
+            database,
+            _repository_root(),
+            backend="trio",
+            backend_options={"restrict_keyboard_interrupt_to_checkpoints": True},
+        )
 
 
 def main() -> None:

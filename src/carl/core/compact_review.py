@@ -2,11 +2,13 @@
 
 import hashlib
 import json
-from typing import cast
+from collections.abc import Mapping
+from typing import Literal, cast
 
 from pydantic import ConfigDict, Field, RootModel
 
 from carl.core.composed_projection import (
+    ComposedAnalysis,
     ComposedListingProjection,
     ProjectionRevision,
     ScalarFieldChange,
@@ -18,6 +20,7 @@ from carl.core.models import JsonValue, StrictModel
 from carl.core.review_response_pages import PagedReviewBatchAcquisition
 from carl.core.review_workspace import (
     ListingReviewRecord,
+    MissingRouteEstimate,
     ProjectionRevisionComponent,
     ReviewBatchAcquisition,
     ReviewBatchItem,
@@ -91,11 +94,40 @@ def analysis_claude_details(value: JsonValue, *, include_details: bool = False) 
     }
 
 
+class CompactGalleryImage(StrictModel):
+    gallery_order: int = Field(ge=0)
+    original_url: str
+    photo_identifier: str | None
+    image_result_record_identifier: str | None
+    image_artifact_identifier: str | None
+    download_state: str
+    width: int | None = Field(default=None, gt=0)
+    height: int | None = Field(default=None, gt=0)
+
+
+class CompactGallery(StrictModel):
+    referenced_image_count: int = Field(ge=0)
+    saved_image_count: int = Field(ge=0)
+    images: tuple[CompactGalleryImage, ...] = Field(max_length=100)
+    images_truncated: bool
+    reference_set_truncated: bool
+
+
+class CompactListingAnalysis(ComposedAnalysis):
+    text: str | None = None
+    text_truncated: bool = False
+
+
 class CompactReviewProjection(WorkspaceListingSummary):
     as_of_completion_sequence: int = Field(ge=0)
     projection_revision: ProjectionRevision
     description: JsonValue
     seller_reference: str | None
+    gallery: CompactGallery | None = Field(default=None, exclude_if=lambda value: value is None)
+    analyses: tuple[CompactListingAnalysis, ...] | None = Field(
+        default=None, max_length=20, exclude_if=lambda value: value is None
+    )
+    analyses_truncated: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CompactReviewItem(StrictModel):
@@ -119,12 +151,26 @@ class CompactReviewBatch(StrictModel):
     items: tuple[CompactReviewItem, ...] = Field(max_length=100)
     next_cursor: str | None
     scanned_page_count: int
+    has_more: bool = False
+    scan_stop_reason: Literal["batch_full", "scan_limit", "exhausted"] | None = None
+    concurrently_claimed_count: int = Field(default=0, ge=0)
+    travel_estimate_missing_count: int = Field(default=0, ge=0)
+    travel_estimate_unavailable_count: int = Field(default=0, ge=0)
+    travel_estimate_included_unknown_count: int = Field(default=0, ge=0)
+    route_refresh_required: bool = False
+    travel_refresh_hint: str | None = None
+    travel_refresh_listing_identifiers: tuple[str, ...] = Field(default=(), max_length=100)
+    travel_refresh_listings_truncated: bool = False
+    travel_refresh_next_cursor: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class CompactReviewBatchAcquisition(StrictModel):
     batch: CompactReviewBatch
     lease: ReviewClaimLease | None
     sellers: dict[str, JsonValue]
+    has_more: bool = False
 
 
 class WorkspaceListingResponse(RootModel[WorkspaceListingReview | CompactWorkspaceListingReview]):
@@ -139,9 +185,27 @@ class ReviewBatchAcquisitionResponse(
     model_config = ConfigDict(json_schema_extra={"type": "object"})
 
 
+def _compact_seller(value: JsonValue) -> JsonValue:
+    """Drop seller image payloads from response summaries, preserving full evidence."""
+
+    if isinstance(value, dict):
+        return {
+            key: _compact_seller(item)
+            for key, item in cast(dict[str, JsonValue], value).items()
+            if not any(
+                marker in key.replace("_", "").replace("-", "").casefold()
+                for marker in ("profilepic", "profilephoto", "profileimage", "avatar", "thumbnail")
+            )
+        }
+    if isinstance(value, list):
+        return [_compact_seller(item) for item in cast(list[JsonValue], value)]
+    return value
+
+
 def _seller_reference(value: JsonValue, sellers: dict[str, JsonValue]) -> str | None:
     if value is None:
         return None
+    value = _compact_seller(value)
     # Seller payloads need not contain a stable marketplace profile identifier.
     reference = hashlib.sha256(
         json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
@@ -154,6 +218,11 @@ def _compact_item(
     projection: ComposedListingProjection,
     review: ReviewBatchItem | WorkspaceListingReview,
     sellers: dict[str, JsonValue],
+    *,
+    include_gallery: bool = False,
+    include_analyses: bool = False,
+    analysis_texts: Mapping[str, str | None] | None = None,
+    travel_included: bool = False,
 ) -> CompactReviewItem:
     def value(name: str) -> JsonValue:
         field = getattr(projection, name)
@@ -205,7 +274,52 @@ def _compact_item(
         saved_image_count=None if gallery is None else gallery.saved_image_count,
         analysis_available=bool(projection.analyses) or projection.analyses_truncated,
         warnings=projection.warnings,
-        route_estimate=projection.route_estimate,
+        route_estimate=(
+            MissingRouteEstimate()
+            if projection.route_estimate is None and travel_included
+            else projection.route_estimate
+        ),
+        analyses=(
+            tuple(
+                _compact_analysis(
+                    analysis,
+                    None
+                    if analysis_texts is None
+                    else analysis_texts.get(analysis.descriptor.analysis_record_identifier),
+                )
+                for analysis in projection.analyses
+            )
+            if include_analyses
+            else None
+        ),
+        analyses_truncated=projection.analyses_truncated if include_analyses else None,
+        gallery=(
+            CompactGallery(
+                referenced_image_count=gallery.referenced_image_count,
+                saved_image_count=gallery.saved_image_count,
+                images=tuple(
+                    CompactGalleryImage.model_validate(
+                        image.descriptor.model_dump(
+                            include={
+                                "gallery_order",
+                                "original_url",
+                                "photo_identifier",
+                                "image_result_record_identifier",
+                                "image_artifact_identifier",
+                                "download_state",
+                                "width",
+                                "height",
+                            }
+                        )
+                    )
+                    for image in gallery.images
+                ),
+                images_truncated=gallery.images_truncated,
+                reference_set_truncated=gallery.reference_set_truncated,
+            )
+            if include_gallery and gallery is not None
+            else None
+        ),
     )
     return CompactReviewItem(
         projection=compact_projection,
@@ -221,9 +335,32 @@ def _compact_item(
     )
 
 
-def compact_workspace_listing(listing: WorkspaceListingReview) -> CompactWorkspaceListingReview:
+def _compact_analysis(analysis: ComposedAnalysis, text: str | None) -> CompactListingAnalysis:
+    encoded = b"" if text is None else text.encode("utf-8")
+    truncated = len(encoded) > 8_192
+    return CompactListingAnalysis(
+        descriptor=analysis.descriptor,
+        applicability=analysis.applicability,
+        applicability_reasons=analysis.applicability_reasons,
+        text=encoded[:8_189].decode("utf-8", errors="ignore") + "…" if truncated else text,
+        text_truncated=truncated,
+    )
+
+
+def compact_workspace_listing(
+    listing: WorkspaceListingReview,
+    *,
+    analysis_texts: Mapping[str, str | None] | None = None,
+) -> CompactWorkspaceListingReview:
     sellers: dict[str, JsonValue] = {}
-    item = _compact_item(listing, listing, sellers)
+    item = _compact_item(
+        listing,
+        listing,
+        sellers,
+        include_gallery=True,
+        include_analyses=True,
+        analysis_texts=analysis_texts,
+    )
     return CompactWorkspaceListingReview(listing=item, sellers=sellers)
 
 
@@ -232,7 +369,10 @@ def compact_review_acquisition(
 ) -> CompactReviewBatchAcquisition:
     sellers: dict[str, JsonValue] = {}
     batch = acquisition.batch
-    items = tuple(_compact_item(item.projection, item, sellers) for item in batch.items)
+    items = tuple(
+        _compact_item(item.projection, item, sellers, travel_included=batch.travel_included)
+        for item in batch.items
+    )
     return CompactReviewBatchAcquisition(
         batch=CompactReviewBatch(
             record_identifier=batch.record_identifier,
@@ -241,7 +381,19 @@ def compact_review_acquisition(
             items=items,
             next_cursor=batch.next_cursor,
             scanned_page_count=batch.scanned_page_count,
+            has_more=batch.next_cursor is not None,
+            scan_stop_reason=batch.scan_stop_reason,
+            concurrently_claimed_count=batch.concurrently_claimed_count,
+            travel_estimate_missing_count=batch.travel_estimate_missing_count,
+            travel_estimate_unavailable_count=batch.travel_estimate_unavailable_count,
+            travel_estimate_included_unknown_count=batch.travel_estimate_included_unknown_count,
+            route_refresh_required=batch.route_refresh_required,
+            travel_refresh_hint=batch.travel_refresh_hint,
+            travel_refresh_listing_identifiers=batch.travel_refresh_listing_identifiers,
+            travel_refresh_listings_truncated=batch.travel_refresh_listings_truncated,
+            travel_refresh_next_cursor=batch.travel_refresh_next_cursor,
         ),
         lease=acquisition.lease,
         sellers=sellers,
+        has_more=batch.next_cursor is not None,
     )

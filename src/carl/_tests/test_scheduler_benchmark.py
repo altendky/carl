@@ -6,20 +6,24 @@
 import json
 import sys
 from pathlib import Path
+from typing import cast
 
 import anyio
 import httpx
 import pytest
 from pydantic import ValidationError
 
+from carl._tests.test_worker import _provenance
 from carl.benchmark_cli import scheduler
 from carl.core.benchmark import BenchmarkConfig, BenchmarkMode, BenchmarkScenario
 from carl.core.json import encode_json
 from carl.core.models import JsonValue
+from carl.core.resources import ResourceRequest
 from carl.core.stages import StageAttemptContext
 from carl.core.worker import RetryWork
 from carl.io import scheduler_benchmark as benchmark_io
 from carl.io.claude import ClaudeCli
+from carl.io.logical_scheduler import LogicalScheduler
 from carl.io.scheduler_benchmark import run_scheduler_benchmark
 from carl.io.sqlite import Database
 from carl.io.stage_policy import StagePolicy, _Review
@@ -72,6 +76,7 @@ async def test_profiles_are_offline_bounded_and_use_real_runtime(
     )
     result = report.iterations[0]
     assert report.workload == "synthetic_offline"
+    assert "production_cpu_unmetered" in report.coverage
     assert result.elapsed_ns > 0 and result.setup_ns > 0 and result.cleanup_ns >= 0
     assert result.completed_per_second is None
     assert all(
@@ -89,11 +94,42 @@ async def test_profiles_are_offline_bounded_and_use_real_runtime(
     elif scenario == BenchmarkScenario.IDLE_PROGRESS_ROOTS:
         assert result.synthetic_parent_executions == 0
     elif scenario == BenchmarkScenario.WATCH_HISTORY_FANOUT:
-        assert result.counters["inactive_members_before"] >= config.items * config.history_rounds
+        assert (
+            result.counters["historical_checkpoints_before"] >= config.items * config.history_rounds
+        )
         assert result.synthetic_parent_executions == config.items
         assert result.counters["timed_sqlite_vm_steps"] > 0
     elif scenario in {BenchmarkScenario.HTTP_IMAGES, BenchmarkScenario.CPU_DECODE_PRESSURE}:
         assert result.capture_invocations == config.items and result.completed == config.items
+        if scenario == BenchmarkScenario.CPU_DECODE_PRESSURE:
+            assert "image_publication_explicitly_gated" in result.checks
+
+
+@pytest.mark.anyio
+async def test_sampling_reports_unmetered_cpu_separately_from_capacity_bounds(
+    tmp_path: Path,
+) -> None:
+    config = BenchmarkConfig(
+        scenario=BenchmarkScenario.CPU_DECODE_PRESSURE,
+        items=2,
+        capacities={"cpu": 1, "http": 1, "analysis": 1},
+    )
+    async with Database.managed(
+        tmp_path / "benchmark.sqlite3", initialize=True, resource_capacities=config.capacities
+    ) as database:
+        state = benchmark_io._State(config, tmp_path, b"", _provenance())
+        state.scheduler = LogicalScheduler(
+            config.capacities, unmetered_resources=frozenset({"cpu"})
+        )
+        assert state.scheduler.reserve_persistent(
+            "observation", (ResourceRequest(name="cpu", units=3), ResourceRequest(name="http"))
+        )
+        try:
+            assert await benchmark_io._sample_once(database, state) == {"cpu": 3, "http": 1}
+            assert state.counters["unmetered_cpu_peak_units"] == 3
+            assert state.peak == {"http": 1}
+        finally:
+            state.scheduler.release_persistent("observation")
 
 
 @pytest.mark.anyio
@@ -140,7 +176,7 @@ async def test_outage_clock_advance_waits_for_the_offline_review_publication(
             not review_ready.is_set()
             and isinstance(outcome, RetryWork)
             and isinstance(outcome.reason, dict)
-            and outcome.reason.get("kind") == "connectivity_outage"
+            and cast("dict[str, JsonValue]", outcome.reason).get("kind") == "connectivity_outage"
         ):
             review_ready.set()
             await release_review.wait()

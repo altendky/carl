@@ -132,7 +132,12 @@ def _registry(
 
 
 async def _case(
-    database: Database, root: Path, *, geocode: bool = False, local: bool = False
+    database: Database,
+    root: Path,
+    *,
+    geocode: bool = False,
+    local: bool = False,
+    origin_intent: bool = False,
 ) -> _Case:
     directories, configuration = _configured(root)
     if local:
@@ -150,7 +155,7 @@ async def _case(
             request_identifier=str(uuid4()), listing_identifier="1234567890"
         ),
         destination=destination,
-        origin_identity=await service.origin_identity(),
+        origin_identity=None if origin_intent else await service.origin_identity(),
         destination_identity=travel_destination_identity(destination),
     )
     registry = _registry(database, service, clock)
@@ -220,6 +225,7 @@ async def test_hosted_refresh_has_separate_resources_and_schema1_review_reader_r
         )
         assert await _charges(database, case.initial.operation_identifier) == (2 if geocode else 1)
         # This is the exact frozen-boundary reader used by ReviewApplication.
+        assert case.payload.origin_identity is not None
         retained = await database.latest_travel_estimate_records(
             (case.payload.request.listing_identifier,),
             origin_identity=case.payload.origin_identity,

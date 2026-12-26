@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from carl._tests.test_progress_migration import _snapshot
+from carl._tests.test_progress_migration import _assert_old_rows, _snapshot
 from carl._tests.test_scheduler_migration import _copy_columns, _legacy
 from carl.io.db import DatabaseConnections
 from carl.io.sqlite import Database
@@ -46,7 +46,7 @@ async def test_schema22_query_indexes_preserve_all_retained_rows(tmp_path: Path)
     await _schema22(path)
     before = _snapshot(path)
     async with Database.managed(path) as database:
-        assert _snapshot(path) == before
+        _assert_old_rows(path, before)
         async with database._connections.reader() as connection:
             indexes = {
                 str(row[0])
@@ -57,7 +57,7 @@ async def test_schema22_query_indexes_preserve_all_retained_rows(tmp_path: Path)
             assert {"work_events_terminal_time", "work_items_completed_acquisition"} <= indexes
             assert await (await connection.execute("PRAGMA foreign_key_check")).fetchall() == []
     async with Database.managed(path):
-        assert _snapshot(path) == before
+        _assert_old_rows(path, before)
 
 
 async def test_schema22_unknown_hash_is_rejected(tmp_path: Path) -> None:

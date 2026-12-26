@@ -539,6 +539,24 @@ async def _usable_retained_item_acquisition(
     }
 
 
+async def item_acquisition_candidates(
+    payload: CollectItemPayload,
+    context: AttemptContext,
+    dependencies: FacebookWorkerDependencies,
+) -> tuple[dict[str, JsonValue], ...]:
+    """Discover same-intent retained acquisitions without reading their bodies."""
+
+    resource = acquisition_resource_identity(COLLECT_ITEM_WORK_KIND, payload.as_json())
+    if resource is None:
+        return ()
+    return await dependencies.database.completed_acquisition_candidates(
+        COLLECT_ITEM_WORK_KIND,
+        resource,
+        work_identifier=context.work_item_identifier,
+        since_work_created=True,
+    )
+
+
 async def prepare_item_collection(
     payload: CollectItemPayload,
     context: AttemptContext,
@@ -547,14 +565,8 @@ async def prepare_item_collection(
     """Reuse only complete, usable evidence acquired during this work intent."""
 
     extract_component = build_component_registry().require(EXTRACT_FACEBOOK)
-    resource = acquisition_resource_identity(COLLECT_ITEM_WORK_KIND, payload.as_json())
-    if resource is not None:
-        candidates = await dependencies.database.completed_acquisition_candidates(
-            COLLECT_ITEM_WORK_KIND,
-            resource,
-            work_identifier=context.work_item_identifier,
-            since_work_created=True,
-        )
+    candidates = await item_acquisition_candidates(payload, context, dependencies)
+    if candidates:
         for candidate in candidates:
             result = candidate.get("result")
             acquisition_identifier = (

@@ -415,21 +415,22 @@ async def test_retired_cancelled_search_cooldown_preserves_explicit_deadlines(
 async def test_v12_migration_rebuilds_checks_preserving_requests_and_foreign_keys(
     tmp_path: Path,
 ) -> None:
-    from carl._tests.legacy_schema import remove_fair_schema
+    from carl._tests.legacy_schema import remove_fair_schema, without_fair_schema
 
     path = tmp_path / "db.sqlite3"
     async with Database.managed(path, initialize=True) as database:
         await _enqueue(database, "root")
         await _enqueue(database, "child", "root")
     # Existing table constraints are stricter in v12; emulate them without relying on git.
+    historical_schema = without_fair_schema(sqlite_io._SCHEMA)
     with sqlite3.connect(path) as connection:
         remove_fair_schema(connection)
         connection.execute("DROP TABLE work_cancellation_requests")
         connection.execute("DROP TABLE work_dependencies")
         for name in ("work_items", "work_events"):
-            start = sqlite_io._SCHEMA.index(f"CREATE TABLE IF NOT EXISTS {name} (")
-            end = sqlite_io._SCHEMA.index(") STRICT;", start) + len(") STRICT;")
-            sql = sqlite_io._SCHEMA[start:end].replace(
+            start = historical_schema.index(f"CREATE TABLE IF NOT EXISTS {name} (")
+            end = historical_schema.index(") STRICT;", start) + len(") STRICT;")
+            sql = historical_schema[start:end].replace(
                 f"CREATE TABLE IF NOT EXISTS {name} (", f"CREATE TABLE {name}_v12 ("
             )
             sql = (

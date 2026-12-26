@@ -22,9 +22,10 @@ from carl.core.scheduler_activity import (
     SchedulerWorkCounts,
     SchedulerWorkStatus,
 )
+from carl.io import scheduler_activity_native
 
 if TYPE_CHECKING:
-    from apsw import AsyncConnection
+    from apsw import AsyncConnection, Connection
 
 MINUTE_NS = 60_000_000_000
 RETENTION_NS = 24 * 60 * MINUTE_NS
@@ -184,8 +185,8 @@ async def initialize(connection: AsyncConnection) -> None:
 
 
 async def _started(connection: AsyncConnection, now: int) -> None:
-    await connection.execute(
-        "UPDATE scheduler_meta SET value=? WHERE key='started' AND (value=0 OR value>?)", (now, now)
+    await connection.async_run(
+        scheduler_activity_native.started, cast("Connection", cast(object, connection)), now
     )
 
 
@@ -200,77 +201,35 @@ async def rollup(
     count: int = 1,
     censored: bool = False,
 ) -> None:
-    await _started(connection, now)
-    bucket = -1
-    if duration is not None and duration >= 0 and not censored:
-        bucket = next(
-            (
-                index
-                for index, upper in enumerate(SCHEDULER_DURATION_BUCKETS_NS)
-                if duration <= upper
-            ),
-            len(SCHEDULER_DURATION_BUCKETS_NS),
-        )
-    valid = duration is not None and duration >= 0 and not censored
-    await connection.execute(
-        """INSERT INTO scheduler_rollups VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(scope,minute_ns,metric,method,bucket) DO UPDATE SET
-        count=count+excluded.count,total_ns=total_ns+excluded.total_ns,maximum_ns=max(maximum_ns,excluded.maximum_ns),censored=censored+excluded.censored""",
-        (
-            scope,
-            now // MINUTE_NS * MINUTE_NS,
-            metric,
-            method,
-            bucket,
-            0 if censored else count,
-            duration if valid else 0,
-            duration if valid else 0,
-            int(censored),
-        ),
+    await connection.async_run(
+        scheduler_activity_native.rollup,
+        cast("Connection", cast(object, connection)),
+        scope,
+        now,
+        metric,
+        duration=duration,
+        method=method,
+        count=count,
+        censored=censored,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
     )
-    size = await (
-        await connection.execute("SELECT value FROM scheduler_meta WHERE key='rollup_rows'")
-    ).fetchone()
-    if size is not None and cast(int, size[0]) > ROLLUP_ROW_CAP:
-        evicted = await (
-            await connection.execute(
-                "SELECT minute_ns FROM scheduler_rollups ORDER BY minute_ns,scope,metric,method,bucket LIMIT 64"
-            )
-        ).fetchall()
-        if evicted:
-            await connection.execute(
-                "UPDATE scheduler_meta SET value=max(value,?) WHERE key='retained_since'",
-                (max(cast(int, row[0]) for row in evicted) + MINUTE_NS,),
-            )
-        await connection.execute(
-            "DELETE FROM scheduler_rollups WHERE (scope,minute_ns,metric,method,bucket) IN (SELECT scope,minute_ns,metric,method,bucket FROM scheduler_rollups ORDER BY minute_ns,scope,metric,method,bucket LIMIT 64)"
-        )
 
 
 async def close_wait(
     connection: AsyncConnection, scope: str, work: str, now: int, *, admitted: bool = False
 ) -> None:
-    row = await (
-        await connection.execute(
-            "SELECT reason,started_ns,last_seen_ns,expires_ns FROM scheduler_waits WHERE scope=? AND work_id=?",
-            (scope, work),
-        )
-    ).fetchone()
-    if row is None:
-        return
-    if row[0] == "resource":
-        duration = now - cast(int, row[1])
-        await rollup(
-            connection,
-            scope,
-            now,
-            "observed_resource_wait",
-            duration=duration,
-            method="observed_lower_bound",
-            censored=not admitted or cast(int, row[3]) < now or duration < 0,
-        )
-    await connection.execute(
-        "DELETE FROM scheduler_waits WHERE scope=? AND work_id=?", (scope, work)
+    await connection.async_run(
+        scheduler_activity_native.close_wait,
+        cast("Connection", cast(object, connection)),
+        scope,
+        work,
+        now,
+        admitted=admitted,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
     )
 
 
@@ -407,80 +366,29 @@ async def observe(
 async def claimed(
     connection: AsyncConnection, *, stage: str, execution: int, scope: str, work: str, now: int
 ) -> None:
-    await close_wait(connection, scope, work, now, admitted=True)
-    others = await (
-        await connection.execute(
-            "SELECT scope FROM scheduler_waits WHERE work_id=? LIMIT 32", (work,)
-        )
-    ).fetchall()
-    for other in others:
-        await close_wait(connection, str(other[0]), work, now)
-    await connection.execute(
-        "INSERT OR IGNORE INTO scheduler_executions(stage_id,execution,scope,work_id,started_ns) VALUES(?,?,?,?,?)",
-        (stage, execution, scope, work, now),
+    await connection.async_run(
+        scheduler_activity_native.claimed,
+        cast("Connection", cast(object, connection)),
+        stage=stage,
+        execution=execution,
+        scope=scope,
+        work=work,
+        now=now,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
+        sample_row_cap=SAMPLE_ROW_CAP,
     )
-    if not await connection.changes():
-        return
-    await rollup(connection, scope, now, "admissions")
-    ready = await (
-        await connection.execute(
-            "SELECT ready_since_utc_ns FROM fair_ready WHERE work_item_id=?", (work,)
-        )
-    ).fetchone()
-    if ready is not None:
-        duration = now - cast(int, ready[0])
-        await rollup(
-            connection,
-            scope,
-            now,
-            "queue_delay",
-            duration=duration,
-            method="utc_estimate",
-            censored=duration < 0,
-        )
-    size = await (
-        await connection.execute("SELECT value FROM scheduler_meta WHERE key='sample_rows'")
-    ).fetchone()
-    if size is not None and cast(int, size[0]) > SAMPLE_ROW_CAP:
-        await connection.execute(
-            "DELETE FROM scheduler_executions WHERE (stage_id,execution) IN (SELECT stage_id,execution FROM scheduler_executions WHERE ended_ns IS NOT NULL ORDER BY ended_ns,stage_id,execution LIMIT 32)"
-        )
-        size = await (
-            await connection.execute("SELECT value FROM scheduler_meta WHERE key='sample_rows'")
-        ).fetchone()
-        if size is not None and cast(int, size[0]) > SAMPLE_ROW_CAP:
-            await connection.execute(
-                "DELETE FROM scheduler_executions WHERE (stage_id,execution) IN (SELECT stage_id,execution FROM scheduler_executions ORDER BY started_ns,stage_id,execution LIMIT 32)"
-            )
-            await connection.execute(
-                "UPDATE scheduler_meta SET value=value+? WHERE key='dropped_samples'",
-                (await connection.changes(),),
-            )
-            await connection.execute(
-                "UPDATE scheduler_meta SET value=max(value,?) WHERE key='active_loss_at'", (now,)
-            )
 
 
 async def after_transition(connection: AsyncConnection, now: int) -> None:
     """End a censored interval only after all potentially missing executions stop."""
-    row = await (
-        await connection.execute(
-            "SELECT value FROM scheduler_meta WHERE key='active_loss_at' AND value>0"
-        )
-    ).fetchone()
-    if row is None:
-        return
-    running = await (
-        await connection.execute(
-            "SELECT value FROM scheduler_gauges WHERE subject='stage' AND state='running'"
-        )
-    ).fetchone()
-    if running is not None and running[0] == 0:
-        await connection.execute(
-            "UPDATE scheduler_meta SET value=max(value,?) WHERE key='retained_since'",
-            ((max(now, cast(int, row[0])) // MINUTE_NS + 1) * MINUTE_NS,),
-        )
-        await connection.execute("UPDATE scheduler_meta SET value=0 WHERE key='active_loss_at'")
+    await connection.async_run(
+        scheduler_activity_native.after_transition,
+        cast("Connection", cast(object, connection)),
+        now,
+        minute_ns=MINUTE_NS,
+    )
 
 
 async def finished(
@@ -492,36 +400,18 @@ async def finished(
     duration: int | None,
     outcome: str,
 ) -> None:
-    row = await (
-        await connection.execute(
-            "SELECT scope,ended_ns,work_id FROM scheduler_executions WHERE stage_id=? AND execution=?",
-            (stage, execution),
-        )
-    ).fetchone()
-    if row is None or row[1] is not None:
-        return
-    await connection.execute(
-        "UPDATE scheduler_executions SET ended_ns=?,outcome=? WHERE stage_id=? AND execution=?",
-        (now, outcome, stage, execution),
-    )
-    scope = str(row[0])
-    await rollup(
-        connection,
-        scope,
-        now,
-        "phase_runtime",
+    await connection.async_run(
+        scheduler_activity_native.finished,
+        cast("Connection", cast(object, connection)),
+        stage=stage,
+        execution=execution,
+        now=now,
         duration=duration,
-        method="monotonic",
-        censored=duration is None or duration < 0,
+        outcome=outcome,
+        minute_ns=MINUTE_NS,
+        duration_buckets_ns=SCHEDULER_DURATION_BUCKETS_NS,
+        rollup_row_cap=ROLLUP_ROW_CAP,
     )
-    kind = (
-        "stage_completed"
-        if outcome in ("completed", "suspended")
-        else "stage_cancelled"
-        if outcome == "cancelled"
-        else "stage_failed"
-    )
-    await rollup(connection, scope, now, kind)
 
 
 async def physical_release(

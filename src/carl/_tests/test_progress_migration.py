@@ -93,6 +93,7 @@ def _snapshot(path: Path) -> dict[str, tuple[tuple[str, ...], tuple[tuple[object
             for (name,) in connection.execute(
                 "SELECT name FROM sqlite_schema WHERE type='table' AND name!='schema_metadata'"
             )
+            if name != "execution_coordinator" and not name.startswith("logical_")
         }
 
 

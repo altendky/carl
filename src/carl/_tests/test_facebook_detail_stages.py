@@ -283,7 +283,12 @@ async def test_overlapping_detail_reuses_usable_body_but_later_refresh_fetches_a
         overlap, overlap_adapter = await _seed(database, registry)
         completed = await _finish_capture(database, registry, first, adapter)
         assert isinstance(completed, CompletedWork)
-        reused = await _run(registry, stage_manager(database), overlap, overlap_adapter)
+        reuse_check = await _run(registry, stage_manager(database), overlap, overlap_adapter)
+        assert isinstance(reuse_check, WaitWork)
+        assert reuse_check.result["state"] == "waiting_for_item_reuse_check"
+        reused = await _run(
+            registry, stage_manager(database), reuse_check.continuation, overlap_adapter
+        )
         assert isinstance(reused, CompletedWork) and reused.result["reused_acquisition"] is True
         assert capture.captures == 1
         later, later_adapter = await _seed(database, registry)

@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from carl._tests.test_fair_storage import _seed
-from carl._tests.test_stage_storage import NOW, _claim, _definition, _release_resource
+from carl._tests.test_stage_storage import KIND, NOW, _claim, _definition, _release_resource
+from carl.core.fair_scheduling import SchedulingContext
 from carl.core.json import encode_json
 from carl.core.models import NamedInput, NamedOutput, RecordDraft
 from carl.core.resources import ResourceRequest
@@ -49,8 +49,22 @@ def _create_v23(path: Path) -> None:
 def _snapshot(path: Path) -> dict[str, tuple[tuple[object, ...], ...]]:
     with closing(sqlite3.connect(path)) as connection:
         return {
-            name: tuple(sorted(connection.execute(f'SELECT * FROM "{name}"'), key=repr))
+            name: tuple(
+                sorted(
+                    connection.execute(
+                        "SELECT "
+                        + ",".join(
+                            '"' + row[1] + '"'
+                            for row in connection.execute(f'PRAGMA table_info("{name}")')
+                            if row[1] != "logical_cancel_pending"
+                        )
+                        + f' FROM "{name}"'
+                    ),
+                    key=repr,
+                )
+            )
             for (name,) in connection.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            if name != "execution_coordinator" and not name.startswith("logical_")
         }
 
 
@@ -69,10 +83,53 @@ async def _ages(database: Database) -> dict[str, int]:
 
 async def _fixture(path: Path) -> StageLease:
     _create_v23(path)
+    # Seed the five known historical inputs directly: current intake requires a
+    # migrated schema, while this fixture must retain the exact old DDL.
+    with closing(sqlite3.connect(path)) as connection:
+        scheduling = SchedulingContext(root_request_identifier="root").model_dump_json()
+        key = encode_json(["root", "root"])
+        _ = connection.execute(
+            "INSERT INTO fair_roots VALUES(?,?,'background',?)", (key, key, scheduling)
+        )
+        for identifier in ("publish", "running", "deadline", "retry", "initial"):
+            _ = connection.execute(
+                "INSERT INTO work_items(id,kind_parts_json,payload_schema_version,payload_json,deduplication_identity_json,state,priority,eligible_at_utc_ns,created_at_utc_ns) VALUES(?,?,1,'{}',?,'pending',0,?,?)",
+                (identifier, encode_json(list(KIND)), encode_json([identifier]), NOW, NOW),
+            )
+            _ = connection.executemany(
+                "INSERT INTO work_scopes VALUES(?,?,?)",
+                ((identifier, "overall", "[]"), (identifier, "work_kind", encode_json(list(KIND)))),
+            )
+            _ = connection.execute(
+                "INSERT INTO work_requests(id,work_item_id,requester_kind_parts_json,requester_identifier,requested_at_utc_ns,context_json,scheduling_json) VALUES(?,?,'[\"test\",\"root\"]','root',?,'{}',?)",
+                (f"request-{identifier}", identifier, NOW, scheduling),
+            )
+            _ = connection.execute(
+                "INSERT INTO work_scheduling VALUES(?,?,?,'background',?)",
+                (identifier, key, key, scheduling),
+            )
+            _ = connection.execute(
+                "INSERT INTO work_events(id,work_item_id,event_kind,recorded_at_utc_ns,data_json) VALUES(?,?,'enqueued',?,?)",
+                (
+                    f"enqueue-{identifier}",
+                    identifier,
+                    NOW,
+                    encode_json(
+                        {
+                            "request_identifier": f"request-{identifier}",
+                            "holdoff_decisions": [],
+                            "effective_eligible_at_utc_ns": NOW,
+                            "own_eligible_at_utc_ns": NOW,
+                            "shared_cooldown_until_utc_ns": 0,
+                        }
+                    ),
+                ),
+            )
+        assert connection.execute("SELECT count(*) FROM work_items").fetchone() == (5,)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        connection.commit()
     # Opening through the deferred-schema boundary exercises the old DDL as-is.
     async with Database.managed(path, prepare_schema=False) as database, database.transaction():
-        for identifier in ("publish", "running", "deadline", "retry", "initial"):
-            await _seed(database, identifier, root="root", register=False)
         await database.enable_fair_scheduling("test-host", NOW)
 
         async def capture(identifier: str, at: int) -> StageLease:
@@ -184,10 +241,17 @@ async def test_genuine_v23_repairs_live_ages_preserving_every_other_ledger(tmp_p
         assert after["schema_metadata"] == tuple(
             sorted(Database._expected_metadata().items(), key=repr)
         )
-        derived = {"fair_ready", "fair_offers", "schema_metadata"}
-        assert {name: rows for name, rows in after.items() if name not in derived} == {
-            name: rows for name, rows in before.items() if name not in derived
+        assert {str(row[0]): row[1] for row in after["scheduler_meta"]} == {
+            **{str(row[0]): row[1] for row in before["scheduler_meta"]},
+            "initialized": 1,
         }
+        derived = {"fair_ready", "fair_offers", "schema_metadata", "scheduler_meta"}
+        assert after["review_listing_retractions"] == ()
+        assert {
+            name: rows
+            for name, rows in after.items()
+            if name not in derived | {"review_listing_retractions"}
+        } == {name: rows for name, rows in before.items() if name not in derived}
         # Projection repair only changes age, including its matching live offer.
         for table in ("fair_ready", "fair_offers"):
             with closing(sqlite3.connect(path)) as connection:

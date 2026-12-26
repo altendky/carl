@@ -13,8 +13,16 @@ import shutil
 import signal
 import socket
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
@@ -27,6 +35,13 @@ import anyio
 from anyio import sleep as resource_sleep
 
 from carl.core.resources import ResourceLease, ResourceRequest
+from carl.io.execution_owner import ExecutionOwnerBusy, ExecutionOwnerLease
+from carl.io.local_resources import (
+    PhysicalCleanupUncertain,
+    current_local_execution,
+    detached_local_execution,
+    physical_cleanup_uncertain,
+)
 
 
 class ResourceDatabase(Protocol):
@@ -286,6 +301,36 @@ class ResourceManager:
     _services: dict[str, object] = field(default_factory=dict, init=False)
     _closers: dict[str, Callable[[], Awaitable[None]]] = field(default_factory=dict, init=False)
     _closing: bool = field(default=False, init=False)
+    _execution_owner: ExecutionOwnerLease | None = field(default=None, init=False)
+    _active_pool: bool = field(default=False, init=False)
+    _execution_poisoned: bool = field(default=False, init=False)
+
+    @contextmanager
+    def acquire_active_pool(self) -> Iterator[ExecutionOwnerLease]:
+        """Exclude other pools while retaining ownership through root cleanup."""
+
+        self._require_lifecycle()
+        if self._execution_poisoned:
+            raise PhysicalCleanupUncertain(
+                "Execution owner cleanup is unconfirmed; close this database lifecycle before restarting"
+            )
+        if self._active_pool:
+            raise ExecutionOwnerBusy("A Carl execution pool already owns this resource manager")
+        if self._execution_owner is None:
+            self._execution_owner = ExecutionOwnerLease.acquire(self.database.path)
+        self._active_pool = True
+        try:
+            yield self._execution_owner
+        except BaseException as error:
+            if physical_cleanup_uncertain(error):
+                self._execution_poisoned = True
+            raise
+        finally:
+            self._active_pool = False
+
+    @property
+    def execution_owner_descriptor(self) -> int | None:
+        return None if self._execution_owner is None else self._execution_owner.descriptor
 
     def _require_lifecycle(self) -> anyio.abc.TaskGroup:
         if self._tasks is None or self._closing:
@@ -301,6 +346,23 @@ class ResourceManager:
         if key not in self._services:
             self._services[key] = factory()
         return cast(T, self._services[key])
+
+    def existing_service(self, key: str) -> object | None:
+        self._require_lifecycle()
+        return self._services.get(key)
+
+    async def release_service(self, key: str, close: Callable[[], Awaitable[None]]) -> None:
+        """Retire one service only after its physical cleanup has succeeded."""
+
+        self._require_lifecycle()
+        service = self._services[key]
+        await close()
+        if self._services.get(key) is not service:
+            raise RuntimeError("A resource service changed during cleanup")
+        del self._services[key]
+        for registered, closer in tuple(self._closers.items()):
+            if closer == close:
+                del self._closers[registered]
 
     def register_closer(self, key: str, close: Callable[[], Awaitable[None]]) -> None:
         """Close each owned service once, before cancelling its root background tasks."""
@@ -325,7 +387,8 @@ class ResourceManager:
         manager_token = _CURRENT_MANAGER.set(self)
         permits_token = _CURRENT_PERMITS.set(())
         try:
-            await task(*args)
+            with detached_local_execution():
+                await task(*args)
         finally:
             _CURRENT_PERMITS.reset(permits_token)
             _CURRENT_MANAGER.reset(manager_token)
@@ -545,6 +608,11 @@ async def resource_manager_context(
             group_error = error
     finally:
         manager._tasks = None
+        if manager._execution_owner is not None:
+            try:
+                manager._execution_owner.close()
+            except BaseException as error:
+                cleanup_errors.append(error)
         _CURRENT_MANAGER.reset(context_token)
     errors: list[BaseException] = []
     if body_error is not None and (
@@ -564,6 +632,11 @@ def current_resource_manager() -> ResourceManager | None:
     return _CURRENT_MANAGER.get()
 
 
+def current_execution_owner_descriptor() -> int | None:
+    manager = current_resource_manager()
+    return None if manager is None else manager.execution_owner_descriptor
+
+
 def validate_cpu_reservation(units: int = 1) -> ResourceManager:
     """Check CPU reservation metadata before I/O, without waiting or admitting work."""
 
@@ -571,8 +644,15 @@ def validate_cpu_reservation(units: int = 1) -> ResourceManager:
     manager = current_resource_manager()
     if manager is None:
         raise ResourceLeaseLost("CPU reservation requires a managed resource context")
+    local = current_local_execution()
+    if local is not None and "cpu" in local.unmetered_resources:
+        local.validate("cpu", units)
+        return manager
     if units > manager.capacities.get("cpu", 0):
         raise ValueError("CPU reservation exceeds the configured CPU capacity")
+    if local is not None:
+        local.validate("cpu", units)
+        return manager
     permit = _current_permit(manager, "cpu", include_reserved=True)
     if permit is None:
         return manager
@@ -599,6 +679,10 @@ def validate_cpu_reservation(units: int = 1) -> ResourceManager:
 def invalidate_cpu_reservation() -> None:
     """Stop reuse after uncertain physical cleanup without releasing any capacity."""
 
+    local = current_local_execution()
+    if local is not None:
+        local.invalidate("cpu")
+        return
     manager = current_resource_manager()
     if manager is None:
         raise ResourceLeaseLost("CPU invalidation requires an active task CPU borrow")
@@ -620,6 +704,9 @@ async def current_cpu_guard_descriptor(*, required_units: int = 1) -> int:
     """Borrow the live CPU guard FD for inheritance; never close the original FD."""
 
     _positive_units(required_units)
+    local = current_local_execution()
+    if local is not None:
+        return local.borrowed_guard_descriptor("cpu", required_units)
     manager = current_resource_manager()
     permit = None if manager is None else _current_permit(manager, "cpu")
     borrower = (anyio.get_current_task().id, "cpu")
@@ -742,6 +829,11 @@ async def _borrow_resource(
 async def cpu_reservation(units: int = 1) -> AsyncIterator[int]:
     """Reserve weighted CPU capacity, reusing a sufficient current stage allocation."""
 
+    local = current_local_execution()
+    if local is not None:
+        async with local.borrow("cpu", units):
+            yield local.borrowed_guard_descriptor("cpu", units)
+        return
     manager = validate_cpu_reservation(units)
     async with _borrow_resource(manager, "cpu", include_reserved=True, units=units) as borrowed:
         if borrowed:
@@ -762,6 +854,10 @@ def resource_operation[**P, T](
     def decorate(function: Callable[P, Awaitable[T]]) -> Callable[P, Coroutine[Any, Any, T]]:
         @wraps(function)
         async def admitted(*args: P.args, **kwargs: P.kwargs) -> T:
+            local = current_local_execution()
+            if local is not None:
+                async with local.borrow(name):
+                    return await function(*args, **kwargs)
             manager = _CURRENT_MANAGER.get()
             if manager is None:
                 return await function(*args, **kwargs)
@@ -781,7 +877,7 @@ def resource_operation[**P, T](
 
 @resource_operation("cpu")
 async def run_cpu[T](function: Callable[..., T], *args: object) -> T:
-    """Keep capacity until the physical thread finishes, including cancellation."""
+    """Keep physical ownership until the thread finishes, including cancellation."""
 
     return await anyio.to_thread.run_sync(function, *args, abandon_on_cancel=False)
 
@@ -791,26 +887,36 @@ def guarded_process_arguments(
 ) -> tuple[tuple[str, ...], tuple[int, ...]]:
     """Retain analysis capacity in an owned supervisor if Carl itself dies."""
 
-    manager = _CURRENT_MANAGER.get()
-    permit = None if manager is None else _current_permit(manager, "analysis")
-    if permit is None:
-        return argv, ()
+    local = current_local_execution()
+    if local is not None:
+        descriptor = local.borrowed_guard_descriptor("analysis")
+    else:
+        manager = _CURRENT_MANAGER.get()
+        permit = None if manager is None else _current_permit(manager, "analysis")
+        if permit is None:
+            return argv, ()
+        descriptor = permit.guard_descriptor
     executable = argv[0]
     if os.sep in executable and not Path(executable).is_absolute():
         executable = str((directory or Path.cwd()) / executable)
     if shutil.which(executable) is None:
         raise FileNotFoundError("Analysis executable is unavailable")
-    descriptor = permit.guard_descriptor
+    execution_owner = current_execution_owner_descriptor()
+    descriptors = (
+        (descriptor,)
+        if execution_owner is None or execution_owner == descriptor
+        else (descriptor, execution_owner)
+    )
     return (
         (
             sys.executable,
             "-m",
             "carl.io.analysis_supervisor",
-            str(descriptor),
+            ",".join(str(value) for value in descriptors),
             str(timeout_seconds),
             *argv,
         ),
-        (descriptor,),
+        descriptors,
     )
 
 
@@ -826,6 +932,9 @@ async def terminate_guarded_process(process: anyio.abc.Process, *, guarded: bool
             if guarded:
                 # The supervisor still owns an execution guard. Leave the ledger
                 # occupied until its independent deadline kills and reaps the child.
+                local = current_local_execution()
+                if local is not None:
+                    local.invalidate("analysis")
                 for permit in _CURRENT_PERMITS.get():
                     if any(request.name == "analysis" for request in permit.lease.allocations):
                         permit.release_on_exit = False

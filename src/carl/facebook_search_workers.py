@@ -1334,6 +1334,7 @@ def build_search_handler(
                         extract_search_route_definition,
                         decoded.text,
                         acquisition_record_identifier=acquisition_identifier,
+                        requested_search=current_search_request,
                     ),
                 )
                 applied_configuration = extraction.applied_configuration
@@ -1542,6 +1543,7 @@ def build_search_handler(
                                 extract_search_route_definition,
                                 decoded.text,
                                 acquisition_record_identifier=acquisition_identifier,
+                                requested_search=current_search_request,
                             ),
                         )
                         partition_applied_configuration = extraction.applied_configuration

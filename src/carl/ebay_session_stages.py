@@ -591,6 +591,11 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                     + (maximum if charge is None else charge.ordinal),
                 }
             )
+            if charge is not None and not charge.newly_charged and charge.ordinal < maximum:
+                # Recovery conservatively consumes the interrupted dispatch.
+                # A new phase can spend the next recorded policy attempt; it
+                # must retain this operation and never reset the page budget.
+                return _next(deps, context, progress, _CAPTURE)
             if charge is None or not charge.newly_charged:
                 raise AcquisitionFailure(
                     "A previous dispatch has exhausted this request's durable budget",

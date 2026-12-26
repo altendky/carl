@@ -74,6 +74,7 @@ class ResidentSessionPool:
     state_bytes: int = 4 * 1024 * 1024
     maximum_idle_ns: int = 30_000_000_000
     poll_seconds: float = 0.25
+    on_preferred_work: Callable[[str], None] | None = None
     _actors: dict[str, _Actor] = field(default_factory=dict, init=False)
     _quarantined: dict[str, _Actor] = field(default_factory=dict, init=False)
     _tasks: anyio.abc.TaskGroup | None = field(default=None, init=False)
@@ -364,6 +365,9 @@ class ResidentSessionPool:
                 execution = admission.execution
                 if execution is None:
                     wait_until = admission.result.next_eligible_at_utc_ns
+                    preferred = admission.result.preferred_work_identifier
+                    if preferred is not None and self.on_preferred_work is not None:
+                        self.on_preferred_work(preferred)
                 else:
                     result = await self.registry.run(execution)
                     outcome = result.outcome if isinstance(result, StagePublication) else result

@@ -43,6 +43,7 @@ from carl.core.facebook_work import (
 from carl.core.models import Header, JsonValue, StrictModel
 from carl.core.stages import StageAttemptContext, StageDefinition, WaitWork
 from carl.core.work import WorkCapability, WorkRequester
+from carl.core.worker import TerminalFailureWork
 from carl.facebook_session_stages import (
     BoundedFacebookSession,
     FacebookSessionStageDependencies,
@@ -494,3 +495,39 @@ async def test_lost_capture_cannot_dispatch_again_in_the_same_logical_attempt(
         assert work["result"]["acquisition"]["kind"] == "uncertain_previous_dispatch"
         assert work["result"]["acquisition"]["failure_phase"] == "uncertain_previous_dispatch"
         assert all(session.closed for session in sessions.sessions)
+
+
+@pytest.mark.parametrize("stage_kind", (facebook_stages._PARTITION_PARSE, facebook_stages._OPEN))
+async def test_handler_failure_identifies_stage_and_source_without_exception_values(
+    stage_kind: tuple[str, ...],
+) -> None:
+    async def missing_evidence(
+        payload: SearchPhasePayload, context: StageAttemptContext
+    ) -> TerminalFailureWork:
+        del payload, context
+        raise KeyError("protected-session-value-must-not-appear")
+
+    wrapped = facebook_stages._bounded_handler(missing_evidence, stage_kind)
+    outcome = await wrapped(
+        SearchPhasePayload(progress_identifier="progress"),
+        StageAttemptContext(
+            work_item_identifier="work",
+            operation_identifier="operation",
+            lease_token="lease",
+            worker_identifier="worker",
+            attempt=1,
+            stage_identifier="stage",
+            execution=1,
+        ),
+    )
+    assert isinstance(outcome, TerminalFailureWork)
+    assert isinstance(outcome.error, dict)
+    assert outcome.error["kind"] == "search_configuration_or_response_failure"
+    assert outcome.error["type"] == "KeyError"
+    assert outcome.error["stage_kind"] == list(stage_kind)
+    source = outcome.error["source"]
+    assert isinstance(source, dict)
+    assert source["module"] == __name__
+    assert source["function"] == "missing_evidence"
+    assert isinstance(source["line"], int) and source["line"] > 0
+    assert "protected-session-value" not in repr(outcome)

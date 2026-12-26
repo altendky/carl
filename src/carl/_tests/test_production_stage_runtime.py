@@ -29,7 +29,6 @@ from carl.core.http import RequestPlan
 from carl.core.item_analysis import analyze_item_work
 from carl.core.models import JsonValue
 from carl.core.pipeline import SEARCH_PIPELINE_WORK_KIND
-from carl.core.resources import ResourceRequest
 from carl.core.work import WorkDefinition
 from carl.io.claude import ClaudeCli
 from carl.io.httpx import Acquisition, IdentifierFactory
@@ -222,30 +221,37 @@ async def test_invalid_oversized_legacy_payload_is_terminal_and_does_not_stop_po
             assert (await _terminal(database, following.identifier))["state"] == "terminal_failure"
 
 
-async def test_ten_thousand_cpu_blocked_rows_have_fixed_tasks_and_no_payload_reads(
+async def test_ten_thousand_unavailable_phases_have_a_bounded_ready_frontier(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(work_runtime, "user_directories", lambda: _directories(tmp_path))
-    original = Database.fair_dispatch_candidates
+    original_run = work_runtime.LogicalRuntime.run
+    original_reconcile = work_runtime.LogicalRuntime._reconcile
     scanned = anyio.Event()
     task_counts: list[int] = []
     snapshot_reads = 0
+    observed: list[work_runtime.LogicalRuntime] = []
 
-    async def discover(self: Database, **kwargs: JsonValue) -> JsonValue:
-        page = await original(self, **kwargs)
-        task_counts.append(len(anyio.get_running_tasks()))
-        assert len(page.items) <= 32
-        if len(task_counts) >= 3:
-            scanned.set()
-        return page
+    async def blocked_runtime(runtime: work_runtime.LogicalRuntime) -> None:
+        observed.append(runtime)
+        runtime.phase_available = lambda _definition: False
+        await original_run(runtime)
+
+    async def reconcile(runtime: work_runtime.LogicalRuntime) -> None:
+        await original_reconcile(runtime)
+        if len(runtime.entries) == runtime.scheduler.maximum_ready:
+            task_counts.append(len(anyio.get_running_tasks()))
+            if len(task_counts) >= 3:
+                scanned.set()
 
     async def snapshot(self: Database, identifier: str) -> JsonValue:
         nonlocal snapshot_reads
         snapshot_reads += 1
-        raise AssertionError(f"Blocked discovery loaded payload {identifier}")
+        raise AssertionError(f"Logical intake loaded legacy payload snapshot {identifier}")
 
-    monkeypatch.setattr(Database, "fair_dispatch_candidates", discover)
+    monkeypatch.setattr(work_runtime.LogicalRuntime, "run", blocked_runtime)
+    monkeypatch.setattr(work_runtime.LogicalRuntime, "_reconcile", reconcile)
     monkeypatch.setattr(Database, "work_dispatch_snapshot", snapshot)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         template = _definition(
@@ -260,35 +266,33 @@ async def test_ten_thousand_cpu_blocked_rows_have_fixed_tasks_and_no_payload_rea
                 FROM work_items WHERE id='template'""",
                 [(f"queued-{index:05d}", f"queued-{index:05d}") for index in range(10_000)],
             )
-        held, release = anyio.Event(), anyio.Event()
-
-        async def hold_cpu() -> None:
-            async with stage_manager(database).resources.admit(
-                ResourceRequest(name="cpu", units=4)
-            ):
-                held.set()
-                await release.wait()
-
-        async with anyio.create_task_group() as tasks:
-            tasks.start_soon(hold_cpu)
-            await held.wait()
-            try:
-                async with work_runtime.managed_worker_pool(database, tmp_path):
-                    with anyio.fail_after(30):
-                        await scanned.wait()
-                    assert snapshot_reads == 0
-                    # Fair discovery seeks group heads rather than visiting
-                    # every blocked sibling. Sample repeated turns for a fixed
-                    # task bound as the entire 10k backlog remains queued.
-                    assert len(task_counts) >= 3
-                    assert max(task_counts) < 80
-                    assert max(task_counts) - min(task_counts) <= 2
-                    occupied = await database.resource_occupancy(
-                        stage_manager(database).resources.scope
+            await connection.execute(
+                """INSERT INTO work_scopes
+                   SELECT work.id,scope.scope_kind,scope.scope_identity_json
+                   FROM work_items work CROSS JOIN work_scopes scope
+                   WHERE work.id LIKE 'queued-%' AND scope.work_item_id='template'"""
+            )
+        async with work_runtime.managed_worker_pool(database, tmp_path):
+            with anyio.fail_after(30):
+                await scanned.wait()
+            runtime = observed[0]
+            assert snapshot_reads == 0
+            assert len(runtime.entries) == runtime.scheduler.maximum_ready == 256
+            assert runtime.scheduler.pending_count == 256
+            assert runtime.scheduler.running_count == 0
+            assert max(task_counts) < 80
+            assert max(task_counts) - min(task_counts) <= 2
+            assert runtime.scheduler.occupied == {}
+            assert await database.resource_occupancy(stage_manager(database).resources.scope) == {}
+            async with database._connections.reader() as connection:
+                assert await (
+                    await connection.execute(
+                        "SELECT count(*) FROM logical_executions WHERE state='active'"
                     )
-                    assert occupied == {"cpu": 4}
-            finally:
-                release.set()
+                ).fetchone() == (256,)
+                assert await (
+                    await connection.execute("SELECT count(*) FROM work_stages")
+                ).fetchone() == (0,)
 
 
 async def test_outage_probe_releases_execution_resources_and_review_survives_pool_restart(

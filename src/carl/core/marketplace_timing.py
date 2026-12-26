@@ -7,6 +7,7 @@ from carl.core.ebay_items import (
     COLLECT_EBAY_ITEM_WORK_KIND,
 )
 from carl.core.facebook_images import COLLECT_IMAGE_WORK_KIND, IMAGE_NETWORK_ACTIVITY_KIND
+from carl.core.facebook_search_lanes import COLLECT_SEARCH_LANE_WORK_KIND
 from carl.core.facebook_work import (
     COLLECT_ITEM_WORK_KIND,
     COLLECT_SEARCH_WORK_KIND,
@@ -28,6 +29,7 @@ from carl.core.worker import RetryWork
 MARKETPLACE_ACQUISITION_WORK_KINDS = frozenset(
     (
         COLLECT_SEARCH_WORK_KIND,
+        COLLECT_SEARCH_LANE_WORK_KIND,
         COLLECT_ITEM_WORK_KIND,
         COLLECT_IMAGE_WORK_KIND,
         COLLECT_EBAY_SEARCH_WORK_KIND,
@@ -66,6 +68,7 @@ _RETRY_REASONS: dict[tuple[str, ...], frozenset[str]] = {
         ("ebay_transport_failure", "ebay_image_session_failure", "ebay_item_response_failure")
     ),
 }
+_RETRY_REASONS[COLLECT_SEARCH_LANE_WORK_KIND] = _RETRY_REASONS[COLLECT_SEARCH_WORK_KIND]
 
 
 def is_marketplace_retry_reason(kind: tuple[str, ...], reason: JsonValue) -> bool:

@@ -23,6 +23,9 @@ class RefreshEbaySearchPayload(StrictModel):
     search: EbaySearchRequest
     maximum_items: int | None = Field(default=None, ge=1)
     maximum_images: int | None = Field(default=None, ge=1)
+    workspace_record_identifier: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None
+    )
 
 
 def refresh_ebay_search_work(

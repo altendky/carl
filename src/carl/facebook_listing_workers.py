@@ -256,6 +256,7 @@ async def _image_phase(
             await database.saved_facebook_image_candidates_for_references(
                 references[: payload.maximum_images]
             ),
+            references=references[: payload.maximum_images],
         ):
             saved.append(
                 SavedImageCandidate.model_validate(
@@ -430,10 +431,38 @@ async def _image_phase(
         )
         if len(requested) > 1:
             raise RuntimeError("Duplicate listing image group request")
+        bundled: set[str] = set()
         if requested:
             child = requested[0]
         else:
-            result = await database.enqueue_work(
+            additional_requests: list[tuple[WorkRequester, str]] = []
+            for identifier in identifiers:
+                if identifier in bundled:
+                    continue
+                if len(additional_requests) == 31:
+                    break
+                linked = await database.requested_work_identifiers(
+                    requester_kind=("carl", "facebook", "gallery_image_reference"),
+                    requester_identifier=identifier,
+                )
+                # A pre-existing link may target the deduplication winner. Resolve
+                # those after intake so repeated calls retain the same audit edges.
+                if linked:
+                    continue
+                additional_requests.append(
+                    (
+                        WorkRequester(
+                            parent_work_identifier=context.work_item_identifier,
+                            request_identifier=dependencies.new_identifier(),
+                            kind=("carl", "facebook", "gallery_image_reference"),
+                            identifier=identifier,
+                            context={},
+                        ),
+                        dependencies.new_identifier(),
+                    )
+                )
+                bundled.add(identifier)
+            result = await database.enqueue_work_with_requests(
                 definition,
                 WorkRequester(
                     parent_work_identifier=context.work_item_identifier,
@@ -444,9 +473,12 @@ async def _image_phase(
                 ),
                 event_identifier=dependencies.new_identifier(),
                 enqueued_at_utc_ns=dependencies.utc_now_ns(),
+                additional_requests=tuple(additional_requests),
             )
             child = result.work_item_identifier
         for identifier in identifiers:
+            if identifier in bundled:
+                continue
             linked = await database.requested_work_identifiers(
                 requester_kind=("carl", "facebook", "gallery_image_reference"),
                 requester_identifier=identifier,

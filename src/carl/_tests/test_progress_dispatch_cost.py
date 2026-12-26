@@ -14,10 +14,10 @@ import anyio
 import apsw
 import pytest
 
-import carl.io.sqlite as sqlite_io
+import carl.io.logical_execution_storage as execution_io
+import carl.io.logical_intake as intake_io
 from carl import work_runtime
 from carl._tests.test_progress_runtime import _passes, _ProgressRuntime, _sleeping
-from carl._tests.test_worker import _provenance
 from carl.core.json import decode_json, encode_json
 from carl.core.models import JsonValue
 from carl.core.pipeline import SEARCH_PIPELINE_WORK_KIND
@@ -28,12 +28,8 @@ from carl.core.work import (
     WorkDefinition,
     WorkRequester,
 )
-from carl.io.resident_sessions import ResidentSessionPool
+from carl.io.logical_runtime import LogicalRuntime
 from carl.io.sqlite import Database
-from carl.io.stage_dispatcher import StageDispatcher
-from carl.io.stage_workers import StageHandlerRegistry
-from carl.io.stages import stage_manager
-from carl.io.work_progress import build_identifier
 
 pytestmark = pytest.mark.anyio
 _CAPABILITY = WorkCapability(kind=SEARCH_PIPELINE_WORK_KIND, payload_schema_version=1)
@@ -71,25 +67,9 @@ async def _template(database: Database) -> dict[str, _Rows]:
         ("work_requests", "work_item_id=?"),
         ("work_events", "work_item_id=?"),
         ("work_operations", "work_item_id=?"),
-        ("stage_attempts", "work_item_id=?"),
-        ("work_stages", "work_item_id=?"),
-        ("stage_execution_tokens", "stage_id IN (SELECT id FROM work_stages WHERE work_item_id=?)"),
-        ("stage_events", "stage_id IN (SELECT id FROM work_stages WHERE work_item_id=?)"),
+        ("logical_executions", "work_item_id=?"),
         ("work_progress_revisions", "work_id=?"),
         ("work_scheduling", "work_item_id=?"),
-        ("progress_wait_builds", "work_id=? AND state='armed'"),
-        (
-            "progress_wait_source_chunks",
-            "build_id IN (SELECT id FROM progress_wait_builds WHERE work_id=?)",
-        ),
-        (
-            "progress_wait_members",
-            "build_id IN (SELECT id FROM progress_wait_builds WHERE work_id=?)",
-        ),
-        (
-            "progress_wait_groups",
-            "build_id IN (SELECT id FROM progress_wait_builds WHERE work_id=?)",
-        ),
     )
     result: dict[str, _Rows] = {}
     async with database._connections.reader() as connection:
@@ -102,9 +82,10 @@ async def _template(database: Database) -> dict[str, _Rows]:
             result[table] = _Rows(
                 columns, tuple(dict(zip(columns, row, strict=True)) for row in rows)
             )
-    assert len(result["progress_wait_builds"].rows) == 1
-    assert len(result["progress_wait_members"].rows) == 1
-    assert all(row["ready_count"] == 0 for row in result["fair_root_service"].rows)
+    assert len(result["logical_executions"].rows) == 1
+    descriptor = decode_json(str(result["logical_executions"].rows[0]["resume_json"]))
+    assert isinstance(descriptor, dict) and descriptor["wait_kind"] == "dependency"
+    assert result["logical_executions"].rows[0]["state"] == "active"
     return result
 
 
@@ -140,9 +121,16 @@ def _mapping(template: dict[str, _Rows], ordinal: int) -> dict[str, str]:
             '["workspace","workspace-template-root"]': encode_json(["workspace", workspace]),
         }
     )
-    for row in template["progress_wait_builds"].rows:
-        mapping[str(row["id"])] = build_identifier(
-            mapping[str(row["source_token"])], mapping[str(row["continuation_id"])]
+    for row in template["logical_executions"].rows:
+        descriptor = decode_json(str(row["resume_json"]))
+        assert isinstance(descriptor, dict)
+        descriptor = cast(dict[str, JsonValue], descriptor)
+        assert isinstance(descriptor.get("stage"), dict)
+        stage = cast(dict[str, JsonValue], descriptor["stage"])
+        identifier = stage.get("identifier")
+        assert isinstance(identifier, str)
+        mapping[identifier] = str(
+            uuid5(NAMESPACE_URL, f"progress-sleeper:{ordinal}:stage:{identifier}")
         )
     return mapping
 
@@ -165,6 +153,10 @@ async def _clone(database: Database, template: dict[str, _Rows], start: int, end
                         rewritten: list[apsw.SQLiteValue] = []
                         for column in columns:
                             value = row[column]
+                            if column == "ready_count":
+                                # Owner insertion/projection triggers derive the
+                                # count; copying a count would charge it twice.
+                                value = 0
                             if isinstance(value, str):
                                 value = (
                                     encode_json(_rewrite(decode_json(value), mapping))
@@ -175,12 +167,25 @@ async def _clone(database: Database, template: dict[str, _Rows], start: int, end
                         values.append(tuple(rewritten))
                 statement = f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})"
                 _ = await connection.executemany(statement, values)
+            identifiers = encode_json([mapping["template"] for mapping in maps])
+
+            def project(raw: apsw.Connection, identifiers: str) -> None:
+                rows = raw.execute(
+                    "SELECT work_item_id,resume_json FROM logical_executions WHERE work_item_id IN(SELECT value FROM json_each(?))",
+                    (identifiers,),
+                ).fetchall()
+                for row in rows:
+                    execution_io._project_continuation(raw, str(row[0]), str(row[1]))
+
+            await connection.async_run(  # pyright: ignore[reportUnknownMemberType]
+                project, cast("apsw.Connection", cast(object, connection)), identifiers
+            )
     async with database._connections.reader() as connection:
         assert await (await connection.execute("PRAGMA foreign_key_check")).fetchall() == []
 
 
 async def _measure(
-    database: Database, mode: Literal["ordinary", "fair", "legacy", "loop"]
+    database: Database, runtime: LogicalRuntime, mode: Literal["inbox", "loop"]
 ) -> tuple[int, list[tuple[int, str]]]:
     steps = 0
     starts: list[tuple[int, str]] = []
@@ -200,37 +205,15 @@ async def _measure(
         connection.set_exec_trace(trace)
     try:
         if mode == "loop":
-            manager = stage_manager(database)
-            registry = StageHandlerRegistry((), ())
-            residents = ResidentSessionPool(manager, registry, _provenance(), {})
-
-            async def no_owned(_identifier: str) -> bool:
-                raise AssertionError("No sleeping stage may submit an owned task")
-
-            dispatcher = StageDispatcher(
-                manager, registry, residents, _provenance(), {}, no_owned, lambda _kind: False
-            )
-            _ = await dispatcher._progress()
-            await dispatcher._recover()
-            assert await database.resource_occupancy(manager.resources.scope) == {}
-        elif mode == "legacy":
-            page = await database.expired_legacy_work_candidates(now_utc_ns=time_ns(), limit=32)
-            assert page.items == ()
-        elif mode == "fair":
-            page = await database.fair_dispatch_candidates(
-                scope=stage_manager(database).resources.scope,
-                supported_capabilities=(_CAPABILITY,),
-                now_utc_ns=time_ns(),
-                limit=32,
-            )
-            assert page.items == ()
+            await runtime._reconcile()
+            await runtime._admit()
+            assert not runtime.entries and not runtime.scheduler.occupied
+            assert runtime.scheduler.pending_count == runtime.scheduler.running_count == 0
         else:
-            page = await database.dispatch_candidates(
-                supported_capabilities=(_CAPABILITY,),
-                now_utc_ns=time_ns(),
-                limit=32,
+            page = await database.logical_work_candidates(
+                capabilities=(_CAPABILITY,), now_utc_ns=time_ns(), limit=32
             )
-            assert page.items == ()
+            assert page == ()
     finally:
         for connection in connections:
             connection.set_exec_trace(None)
@@ -273,36 +256,35 @@ async def test_ten_thousand_distinct_sleeping_roots_are_not_dispatched_or_scanne
         _ = await harness.enqueue_parent(
             "template", "PEER_PAYLOAD-unsupported-child", root="template-root"
         )
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             _ = await _sleeping(database, "template")
-        # Quiet the initial parent's unrelated progress notification before
-        # cloning, so the sample measures sleepers, not a pending fanout pass.
-        while (await database.drain_progress_notifications(now_utc_ns=time_ns())).more:
-            pass
+        assert harness.runtime is not None
+        # The fixture now retains a whole logical attempt and its durable wait,
+        # without creating legacy stage, lease or subscription rows.
         template = await _template(database)
         await _clone(database, template, 1, 32)
         original = decode_json
 
         def metadata_only(value: str | bytes) -> JsonValue:
-            assert "PEER_PAYLOAD" not in str(value), "Dispatch decoded a sleeping work payload"
+            assert '"children"' not in str(value), "Dispatch decoded a sleeping work payload"
             return original(value)
 
-        monkeypatch.setattr(sqlite_io, "decode_json", metadata_only)
-        modes: tuple[Literal["ordinary", "fair", "legacy", "loop"], ...] = (
-            "ordinary",
-            "fair",
-            "legacy",
-            "loop",
-        )
-        small = {mode: await _measure(database, mode) for mode in modes}
+        monkeypatch.setattr(intake_io, "decode_json", metadata_only)
+        monkeypatch.setattr(execution_io, "decode_json", metadata_only)
+        modes: tuple[Literal["inbox", "loop"], ...] = ("inbox", "loop")
+        small = {mode: await _measure(database, harness.runtime, mode) for mode in modes}
         await _clone(database, template, 32, 10000)
-        large = {mode: await _measure(database, mode) for mode in modes}
+        large = {mode: await _measure(database, harness.runtime, mode) for mode in modes}
         measurements: dict[str, JsonValue] = {}
         for mode in modes:
             measurements[f"{mode}_steps_32_roots"] = small[mode][0]
             measurements[f"{mode}_steps_10000_roots"] = large[mode][0]
-            assert large[mode][0] <= small[mode][0] + 1000, (mode, small[mode], large[mode])
+            measurements[f"{mode}_statements_10000_roots"] = [
+                [steps, statement] for steps, statement in large[mode][1]
+            ]
         _ = (tmp_path / "dispatch-cost.json").write_text(encode_json(measurements))
+        for mode in modes:
+            assert large[mode][0] <= small[mode][0] + 1000, (mode, small[mode], large[mode])
         async with database._connections.reader() as connection:
             before = await (
                 await connection.execute(
@@ -311,7 +293,7 @@ async def test_ten_thousand_distinct_sleeping_roots_are_not_dispatched_or_scanne
                 )
             ).fetchone()
             tokens = await (
-                await connection.execute("SELECT count(*) FROM stage_execution_tokens")
+                await connection.execute("SELECT count(*) FROM logical_execution_commands")
             ).fetchone()
             assert await (
                 await connection.execute(
@@ -319,13 +301,13 @@ async def test_ten_thousand_distinct_sleeping_roots_are_not_dispatched_or_scanne
                 )
             ).fetchone() == (10000,)
         calls = sum(len(contexts) for contexts in harness.calls.values())
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             passes = _passes(monkeypatch)
             harness.child.clock.advance(60)
             with anyio.fail_after(15):
                 await passes.wait()
             assert sum(len(contexts) for contexts in harness.calls.values()) == calls == 1
-            assert await database.resource_occupancy(stage_manager(database).resources.scope) == {}
+            assert harness.runtime is not None and harness.runtime.scheduler.occupied == {}
             async with database._connections.reader() as connection:
                 assert (
                     await (
@@ -338,7 +320,7 @@ async def test_ten_thousand_distinct_sleeping_roots_are_not_dispatched_or_scanne
                 )
                 assert (
                     await (
-                        await connection.execute("SELECT count(*) FROM stage_execution_tokens")
+                        await connection.execute("SELECT count(*) FROM logical_execution_commands")
                     ).fetchone()
                     == tokens
                 )

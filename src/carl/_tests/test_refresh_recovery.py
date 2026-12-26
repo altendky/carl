@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from carl._tests.test_ebay_item_workers import _identifiers, _retain_records, _run_next
+from carl._tests.test_logical_execution_storage import _begin
 from carl._tests.test_mixed_workspace import _complete
 from carl._tests.test_review_workspace import _search_run_value
 from carl._tests.test_worker import _definition, _requester
@@ -31,6 +32,7 @@ from carl.core.work import WorkRequester, WorkState
 from carl.core.worker import AttemptContext, CompletedWork, TerminalFailureWork
 from carl.facebook_refresh_workers import RefreshWorkerDependencies, build_refresh_worker_registry
 from carl.io.connectivity import work_retry_budget
+from carl.io.logical_execution_storage import LogicalExecutionStorage
 from carl.io.sqlite import Database
 from carl.review import ReviewApplication
 
@@ -41,15 +43,23 @@ async def _handler_failed_refresh(
     *,
     retained_checkpoint: bool,
     error_kind: str = "unhandled_handler_error",
+    stage: str = "collecting_images",
 ) -> dict[str, JsonValue]:
     checkpoint: dict[str, JsonValue] = {
-        "stage": "collecting_images",
+        "stage": stage,
         "refreshed_search_run_record_identifier": "fresh",
         "item_collections": 141,
         "item_extractions": 141,
         "image_collection_work_identifiers": ["saved-image", "failed-image"],
         "search_scope_changed": True,
     }
+    if stage == "queueing_routes":
+        checkpoint.update(
+            route_refresh_offset=32,
+            route_refresh_work_count=32,
+            route_refresh_queue_complete=False,
+            route_refresh_work_identifier_sample=["route-child"],
+        )
     await _retain_records(
         database,
         (
@@ -148,6 +158,83 @@ async def test_finalization_recovery_preserves_collected_work_and_latest_checkpo
             await ReviewApplication(database, tmp_path).retry_refresh_finalization(
                 RetryRefreshFinalizationRequest(refresh_work_identifier="refresh")
             )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marketplace", ("facebook", "ebay"))
+@pytest.mark.parametrize("retained_checkpoint", (False, True))
+async def test_finalization_recovery_preserves_partial_route_intake(
+    tmp_path: Path, marketplace: str, retained_checkpoint: bool
+) -> None:
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        checkpoint = await _handler_failed_refresh(
+            database,
+            marketplace,
+            retained_checkpoint=retained_checkpoint,
+            stage="queueing_routes",
+        )
+        children = tuple(
+            [await database.work(identifier) for identifier in ("saved-image", "failed-image")]
+        )
+        result = await ReviewApplication(database, tmp_path).retry_refresh_finalization(
+            RetryRefreshFinalizationRequest(refresh_work_identifier="refresh")
+        )
+        assert result.resumed_stage == "queueing_routes"
+        assert result.refreshed_search_run_record_identifier == "fresh"
+        assert (result.recovered_checkpoint_operation_identifier is None) == retained_checkpoint
+        resumed = await database.work("refresh")
+        assert resumed["state"] == "pending"
+        assert resumed["result"] == checkpoint
+        assert resumed["error"] is None
+        assert (
+            tuple(
+                [await database.work(identifier) for identifier in ("saved-image", "failed-image")]
+            )
+            == children
+        )
+        async with database._connections.reader() as connection:
+            assert await (
+                await connection.execute("SELECT COUNT(*) FROM work_items")
+            ).fetchone() == (3,)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("marketplace", ("facebook", "ebay"))
+async def test_route_finalization_recovery_restarts_a_settled_logical_execution(
+    tmp_path: Path, marketplace: str
+) -> None:
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        checkpoint = await _handler_failed_refresh(
+            database, marketplace, retained_checkpoint=True, stage="queueing_routes"
+        )
+        async with database._connections.writer() as connection:
+            await connection.execute("UPDATE work_items SET state='pending' WHERE id='refresh'")
+        store = LogicalExecutionStorage(database._connections)
+        await store.activate_owner("owner", 1)
+        first = await _begin(store, work_item_identifier="refresh", now_utc_ns=time_ns())
+        await store.settle(
+            first,
+            command_identifier="fail-route-intake",
+            outcome="failed",
+            result=checkpoint,
+            error={"kind": "unhandled_handler_error"},
+            now_utc_ns=time_ns(),
+        )
+        await ReviewApplication(database, tmp_path).retry_refresh_finalization(
+            RetryRefreshFinalizationRequest(refresh_work_identifier="refresh")
+        )
+        resumed = await _begin(
+            store,
+            work_item_identifier="refresh",
+            operation_identifier="resumed-operation",
+            command_identifier="resume-route-intake",
+            now_utc_ns=time_ns(),
+        )
+        assert resumed.attempt == first.attempt + 1
+        snapshot = await store.load("refresh")
+        assert snapshot is not None and snapshot.state == "active"
+        assert snapshot.result == checkpoint
+        assert (await database.work("refresh"))["state"] == "leased"
 
 
 @pytest.mark.anyio

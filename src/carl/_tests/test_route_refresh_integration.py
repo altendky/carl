@@ -125,8 +125,7 @@ async def test_changed_origin_or_location_does_not_compose_old_route(tmp_path: P
         await _run_next(database, registry, app.new_identifier, REFRESH_LISTING_ROUTE_WORK_KIND)
         service.identity = "different-origin"
         changed_origin = await app.get_composed_listing(_read("1001"))
-        assert changed_origin.route_estimate is not None
-        assert changed_origin.route_estimate.record_identifier is None
+        assert changed_origin.route_estimate is None
         service.identity = "origin-one"
         await _completed(
             database,
@@ -149,9 +148,7 @@ async def test_changed_origin_or_location_does_not_compose_old_route(tmp_path: P
             ),
         )
         changed_location = await app.get_composed_listing(_read("1001"))
-        assert changed_location.route_estimate is not None
-        assert changed_location.route_estimate.record_identifier is None
-        assert changed_location.route_estimate.distance_meters == 2000
+        assert changed_location.route_estimate is None
 
 
 @pytest.mark.anyio
@@ -232,9 +229,7 @@ async def test_expired_record_remains_readable_but_no_longer_overrides_live_serv
         record_identifier = first.route_estimate.record_identifier
         clock[0] += (120 if unknown else 604_900) * 1_000_000_000
         after = await app.get_composed_listing(_read("1001"))
-        assert after.route_estimate is not None
-        assert after.route_estimate.record_identifier is None
-        assert after.route_estimate.distance_meters == 1000
+        assert after.route_estimate is None
         assert (await app.get_listing_route_estimate(record_identifier)).estimate == (
             first.route_estimate.model_copy(update={"record_identifier": None})
         )
@@ -279,5 +274,4 @@ async def test_cancellation_during_provider_request_cannot_publish_selected_rout
             service.resume.set()
         assert await database.work_state(request.work_identifier) is WorkState.CANCELLED
         projection = await app.get_composed_listing(_read("1001"))
-        assert projection.route_estimate is not None
-        assert projection.route_estimate.record_identifier is None
+        assert projection.route_estimate is None

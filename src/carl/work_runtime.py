@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,11 +26,12 @@ from carl.core.legacy_capacity import (
 )
 from carl.core.models import CodeProvenance, JsonValue
 from carl.core.resources import ResourceRequest
+from carl.core.stages import StageDefinition
 from carl.dataset_setup_stages import (
     OWNED_STAGE_KIND,
-    build_dataset_setup_owned_registry,
-    build_dataset_setup_prepare_registry,
-    submit_dataset_setup_stage,
+    build_dataset_setup_logical_registry,
+    dataset_setup_phase_available,
+    finish_dataset_setup_logical,
 )
 from carl.ebay_analysis_stages import build_ebay_analysis_stage_registry
 from carl.ebay_analysis_workers import build_ebay_analysis_worker_registry
@@ -59,21 +60,30 @@ from carl.facebook_session_stages import FacebookSessionStageDependencies
 from carl.facebook_stateless_stages import FacebookStatelessStageDependencies
 from carl.io.claude import ClaudeCli
 from carl.io.connectivity import ConnectivityMonitor
+from carl.io.cpu_work_stages import build_cpu_work_stage_registry
 from carl.io.dataset_setup import DatasetSetupEngine
-from carl.io.dataset_workflow_owner import managed_dataset_workflow_service
+from carl.io.execution_owner import ExecutionOwnerLease
+from carl.io.logical_phase import current_resident_identity
+from carl.io.logical_residents import LogicalResidentPool
+from carl.io.logical_runtime import LogicalRuntime
+from carl.io.logical_scheduler import LogicalScheduler
 from carl.io.marketplace_timing_retirement import retire_marketplace_timing
+from carl.io.native_routing_pool import managed_local_persistent_resources
 from carl.io.paths import CarlDirectories, user_directories
 from carl.io.proton import SharedProtonWireproxyManager
 from carl.io.provenance import collect_code_provenance_async, process_invocation
-from carl.io.resident_sessions import ResidentSessionPool
+from carl.io.resource_permits import current_resource_manager
 from carl.io.routing import ConfiguredTravelService
 from carl.io.sqlite import Database
-from carl.io.stage_dispatcher import StageDispatcher
-from carl.io.stage_policy import PolicyStageRegistry, StagePolicy, invalid_initial_handler
+from carl.io.stage_policy import StagePolicy, invalid_initial_handler
 from carl.io.stage_workers import StageHandlerRegistry
-from carl.io.stages import stage_manager
 from carl.io.travel_data import TravelDataManager
 from carl.io.worker import WorkHandlerRegistry
+from carl.io.worker_errors import (
+    WorkerFailureContext,
+    report_worker_failure,
+    unexpected_worker_failure,
+)
 from carl.pipeline_listing_workers import (
     PipelineListingWorkerDependencies,
     build_pipeline_listing_worker_registry,
@@ -83,8 +93,13 @@ from carl.review import ReviewApplication
 from carl.session_stages import build_session_stage_registry
 from carl.stateless_stages import build_stateless_stage_registry
 from carl.travel_data_workers import build_travel_data_worker_registry
+from carl.travel_maintenance_workers import build_travel_maintenance_worker_registry
 from carl.travel_stages import TravelStageDependencies, build_travel_stage_registry
 from carl.travel_workers import TravelWorkerDependencies, build_travel_worker_registry
+from carl.workspace_route_backfill_workers import (
+    WorkspaceRouteBackfillDependencies,
+    build_workspace_route_backfill_worker_registry,
+)
 
 
 def _identifier() -> str:
@@ -118,6 +133,7 @@ class RuntimeComposition:
         Callable[[Database, WorkHandlerRegistry], StageHandlerRegistry] | None
     ) = None
     dispatch_gate: anyio.Event | None = None
+    runtime_ready: Callable[[LogicalRuntime], None] | None = None
 
 
 async def prepare_worker_constraints(database: Database, repository_root: Path) -> None:
@@ -277,10 +293,52 @@ async def managed_worker_pool(
     *,
     eligible_identifiers: tuple[str, ...] | None = None,
     claude: ClaudeCli | None = None,
-    worker_count: int | None = None,
     composition: RuntimeComposition | None = None,
 ) -> AsyncGenerator[WorkRuntime]:
-    """Run bounded workers against one shared durable queue."""
+    """Own scheduling once per database, with concurrent in-memory phases."""
+
+    manager = current_resource_manager()
+    if manager is None or manager.database is not database:
+        raise RuntimeError("An execution pool requires its managed database resources")
+    failure_context = WorkerFailureContext()
+    directories = user_directories() if composition is None else composition.directories
+    try:
+        with manager.acquire_active_pool() as owner:
+            async with _managed_owned_worker_pool(
+                database,
+                repository_root,
+                owner_identity=owner,
+                eligible_identifiers=eligible_identifiers,
+                claude=claude,
+                composition=composition,
+                failure_context=failure_context,
+            ) as runtime:
+                yield runtime
+    except BaseException as error:
+        if unexpected_worker_failure(error):
+            # Fatal dispatch or cleanup may arrive inside a cancelled nursery.
+            # Diagnostic failures must never replace the worker's original error.
+            with anyio.CancelScope(shield=True), suppress(Exception):
+                await report_worker_failure(
+                    error,
+                    log_path=directories.worker_error_log_file,
+                    database_path=database.path,
+                    worker_identifier=failure_context.worker_identifier,
+                )
+        raise
+
+
+@asynccontextmanager
+async def _managed_owned_worker_pool(
+    database: Database,
+    repository_root: Path,
+    *,
+    owner_identity: ExecutionOwnerLease,
+    eligible_identifiers: tuple[str, ...] | None,
+    claude: ClaudeCli | None,
+    composition: RuntimeComposition | None,
+    failure_context: WorkerFailureContext,
+) -> AsyncGenerator[WorkRuntime]:
 
     directories = user_directories() if composition is None else composition.directories
     scheduling_now = time_ns if composition is None else composition.scheduling_utc_now_ns
@@ -362,6 +420,17 @@ async def managed_worker_pool(
             new_identifier=_identifier,
         )
     )
+    maintenance = build_travel_maintenance_worker_registry(TravelDataManager(directories))
+    route_backfill_registry = build_workspace_route_backfill_worker_registry(
+        WorkspaceRouteBackfillDependencies(
+            application=ReviewApplication(
+                database=database,
+                repository_root=repository_root,
+                claude=claude,
+                travel_service=ConfiguredTravelService(directories=directories),
+            )
+        )
+    )
     registry = WorkHandlerRegistry(
         handlers=(
             *analysis_registry.handlers,
@@ -377,14 +446,20 @@ async def managed_worker_pool(
             *pipeline_listing_registry.handlers,
             *travel_registry.handlers,
             *build_travel_data_worker_registry(TravelDataManager(directories)).handlers,
+            *maintenance.handlers,
+            *route_backfill_registry.handlers,
         )
     )
-    manager = stage_manager(database)
-    if composition is not None:
-        manager = replace(manager, utc_now_ns=scheduling_now)
+    manager = current_resource_manager()
+    assert manager is not None
+    scheduler = LogicalScheduler(
+        manager.capacities,
+        unmetered_resources=frozenset({"cpu"}),
+        utc_now_ns=scheduling_now,
+    )
     provenance = await collect_code_provenance_async(repository_root)
     invocation = process_invocation()
-    residents = ResidentSessionPool(manager, StageHandlerRegistry((), ()), provenance, invocation)
+    residents = LogicalResidentPool(scheduler, current_resident_identity, utc_now_ns=scheduling_now)
     engine = DatasetSetupEngine(directories, manager=TravelDataManager(directories))
     monitor = (
         ConnectivityMonitor(database, _identifier, scheduling_now)
@@ -434,9 +509,15 @@ async def managed_worker_pool(
                 database, ConfiguredTravelService(directories=directories), _identifier
             )
         ),
-        build_dataset_setup_prepare_registry(database, engine),
+        build_dataset_setup_logical_registry(database, engine),
+        build_cpu_work_stage_registry(
+            database,
+            WorkHandlerRegistry(
+                handlers=(*maintenance.handlers, *route_backfill_registry.handlers)
+            ),
+        ),
     )
-    stages = PolicyStageRegistry(
+    stages = StageHandlerRegistry(
         adapters=tuple(
             replace(adapter, initial_resources=(ResourceRequest(name="cpu"),))
             if adapter.initial_resources is None
@@ -453,87 +534,105 @@ async def managed_worker_pool(
             policy.handler(),
             invalid_initial_handler(),
         ),
-        policy=policy,
     )
-    if {
+    # Internal session lanes have stage-only handlers. Every legacy capability
+    # still requires a stage adapter, while lanes never use a legacy worker.
+    if not {
+        (capability.kind, capability.payload_schema_version) for capability in registry.capabilities
+    } <= {
         (adapter.capability.kind, adapter.capability.payload_schema_version)
         for adapter in stages.adapters
-    } != {
-        (capability.kind, capability.payload_schema_version) for capability in registry.capabilities
     }:
         raise ValueError("The stage runtime must cover every supported work capability")
+    # Durable request ownership provides indexed group heads for fair intake.
+    # Resource admission and service turns remain local to this coordinator.
     await database.enable_fair_scheduling(
-        scope=manager.resources.scope,
-        now_utc_ns=manager.utc_now_ns(),
+        manager.scope,
+        scheduling_now(),
         initial_resources=tuple(
             (adapter.capability, adapter.initial_resources or ()) for adapter in stages.adapters
         ),
         resident_capabilities=tuple(adapter.capability for adapter in session_registry.adapters),
         resident_state_bytes=residents.state_bytes,
     )
-    residents.registry = stages
-    async with proton_manager, anyio.create_task_group() as provider_tasks:
+
+    async def finish_dataset(work_identifier: str, operation_identifier: str, state: str) -> None:
+        await finish_dataset_setup_logical(
+            database,
+            engine,
+            work_identifier,
+            operation_identifier,
+            "completed"
+            if state == "completed"
+            else "cancelled"
+            if state == "cancelled"
+            else "failed",
+        )
+
+    availability: dict[str, tuple[int, bool]] = {}
+
+    def phase_available(definition: StageDefinition) -> bool:
+        if definition.kind != OWNED_STAGE_KIND:
+            return True
+        now = scheduling_now()
+        previous = availability.get(definition.identifier)
+        if previous is not None and 0 <= now - previous[0] < 250_000_000:
+            return previous[1]
+        available = dataset_setup_phase_available(engine, definition)
+        availability.clear()
+        availability[definition.identifier] = now, available
+        return available
+
+    logical = LogicalRuntime(
+        database,
+        stages,
+        scheduler,
+        residents,
+        owner_identity,
+        provenance,
+        invocation,
+        policy,
+        durable_phase=lambda definition: definition.kind[:3] == ("carl", "travel_data", "setup"),
+        eligible_identifiers=eligible_identifiers,
+        utc_now_ns=scheduling_now,
+        dataset_terminal=finish_dataset,
+        phase_available=phase_available,
+    )
+    failure_context.worker_identifier = logical.owner_identifier
+    if composition is not None and composition.runtime_ready is not None:
+        composition.runtime_ready(logical)
+    async with (
+        managed_local_persistent_resources(manager, scheduler),
+        proton_manager,
+        anyio.create_task_group() as provider_tasks,
+    ):
         proton_manager.watcher_task_group = provider_tasks
         try:
             async with (
                 residents.managed(),
-                managed_dataset_workflow_service(
-                    manager,
-                    directories,
-                    lambda owner: build_dataset_setup_owned_registry(database, engine, owner),
-                    provenance,
-                    invocation,
-                ) as datasets,
+                scheduler.managed(),
                 anyio.create_task_group() as task_group,
             ):
-
-                async def submit_owned(identifier: str) -> bool:
-                    stage = await database.stage(identifier)
-                    definition = await database.work_definition(stage.work_item_identifier)
-                    adapter = next(
-                        adapter
-                        for adapter in stages.adapters
-                        if adapter.capability.kind == definition.kind
-                        and adapter.capability.payload_schema_version
-                        == definition.payload_schema_version
-                    )
-                    return await submit_dataset_setup_stage(
-                        manager,
-                        engine,
-                        stage,
-                        adapter.component,
-                        provenance,
-                        invocation,
-                        service=datasets,
-                    )
-
-                dispatcher = StageDispatcher(
-                    manager,
-                    stages,
-                    residents,
-                    provenance,
-                    invocation,
-                    submit_owned,
-                    lambda kind: kind == OWNED_STAGE_KIND,
-                    eligible_identifiers=eligible_identifiers,
-                    execution_count=worker_count,
-                )
 
                 async def dispatch() -> None:
                     if composition is not None and composition.dispatch_gate is not None:
                         await composition.dispatch_gate.wait()
-                    await dispatcher.run()
+                    await logical.run()
 
                 # Pool tasks own independent admission, even if a caller opens
                 # this scope while holding an unrelated resource reservation.
-                _ = task_group.start_soon(manager.resources._run_background, policy.run, ())  # pyright: ignore[reportPrivateUsage]
-                _ = task_group.start_soon(manager.resources._run_background, dispatch, ())  # pyright: ignore[reportPrivateUsage]
+                _ = task_group.start_soon(manager._run_background, policy.run, ())  # pyright: ignore[reportPrivateUsage]
+                _ = task_group.start_soon(manager._run_background, dispatch, ())  # pyright: ignore[reportPrivateUsage]
                 try:
                     yield WorkRuntime(database=database, registry=registry, stages=stages)
                 finally:
                     task_group.cancel_scope.cancel()
         finally:
-            provider_tasks.cancel_scope.cancel()
+            try:
+                with anyio.CancelScope(shield=True):
+                    await logical.aclose()
+            finally:
+                provider_tasks.cancel_scope.cancel()
 
 
 @asynccontextmanager

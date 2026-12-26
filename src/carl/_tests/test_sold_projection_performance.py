@@ -4,7 +4,7 @@
 
 from pathlib import Path
 from time import time_ns
-from typing import cast
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -33,7 +33,11 @@ from carl.core.work import (
     WorkRequester,
 )
 from carl.io.sqlite import Database
-from carl.marketplace_projection import _facebook_listing_statuses, _facebook_projection
+from carl.marketplace_projection import (
+    _facebook_listing_statuses,
+    _facebook_projection,
+    _facebook_projections,
+)
 from carl.review import ReviewApplication
 
 
@@ -129,14 +133,15 @@ async def test_sparse_sold_filter_skips_hydration_and_preserves_cursor_candidate
 
         async def counted(
             application: ReviewApplication,
-            request: GetComposedListingRequest,
+            requests: tuple[GetComposedListingRequest, ...],
             runs: tuple[str, ...],
             as_of: int,
+            **kwargs: Any,
         ):
-            hydrated.append(request.listing_identifier)
-            return await _facebook_projection(application, request, runs, as_of)
+            hydrated.extend(request.listing_identifier for request in requests)
+            return await _facebook_projections(application, requests, runs, as_of, **kwargs)
 
-        monkeypatch.setattr("carl.marketplace_projection._facebook_projection", counted)
+        monkeypatch.setattr("carl.marketplace_projection._facebook_projections", counted)
         request = ListComposedSearchRequest(
             search_run_record_identifier=fb_run,
             additional_search_run_record_identifiers=("ebay-run",),

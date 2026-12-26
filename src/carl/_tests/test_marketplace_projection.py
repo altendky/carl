@@ -459,7 +459,9 @@ async def test_ebay_projection_cursor_freezes_new_detail_and_membership(tmp_path
         # Cursors issued before page size was excluded still work at their original size.
         legacy_cursor = dict(cast(dict[str, JsonValue], raw_cursor))
         legacy_cursor["scope"] = hashlib.sha256(
-            request.model_dump_json(exclude={"cursor"}).encode()
+            request.model_dump_json(
+                exclude={"cursor", "maximum_travel_refresh_listings", "workspace_price_scope"}
+            ).encode()
         ).hexdigest()
         legacy_encoded = (
             base64.urlsafe_b64encode(encode_json(legacy_cursor).encode()).decode().rstrip("=")

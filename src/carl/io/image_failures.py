@@ -7,6 +7,7 @@ from typing import cast
 from carl.core.image_failures import image_acquisition_failure_kind
 from carl.core.models import JsonValue
 from carl.core.review import WorkFailureReasonCount
+from carl.io.refresh_status import REFRESH_CHILD_WORK_IDENTIFIERS, refresh_child_bindings
 from carl.io.sqlite import Database
 
 
@@ -23,7 +24,10 @@ def _strings(value: JsonValue) -> tuple[str, ...]:
 
 
 async def refresh_image_failure_reason_counts(
-    database: Database, work_identifier: str
+    database: Database,
+    work_identifier: str,
+    *,
+    checkpoint: dict[str, JsonValue] | None = None,
 ) -> tuple[WorkFailureReasonCount, ...]:
     """Read current failed image children without changing retained work.
 
@@ -31,9 +35,8 @@ async def refresh_image_failure_reason_counts(
     include historical refreshes and resumed extractions. Read acquisition
     metadata so older generic validation errors still reveal their HTTP cause.
     """
-    work = await database.work(work_identifier)
-    result = work.get("result")
-    checkpoint = _mapping(result)
+    if checkpoint is None:
+        checkpoint = _mapping((await database.work(work_identifier)).get("result"))
     identifiers = [
         identifier
         for key in (
@@ -45,27 +48,21 @@ async def refresh_image_failure_reason_counts(
     ]
     async with database._connections.reader() as connection:  # pyright: ignore[reportPrivateUsage]
         cursor = await connection.execute(
-            """
+            f"""
             WITH selected AS (
                 SELECT value AS id FROM json_each(?)
                 UNION
-                SELECT request.work_item_id FROM work_requests AS request
-                WHERE request.requester_kind_parts_json IN (
-                    '["carl","facebook","search_refresh","image"]',
-                    '["carl","ebay","search_refresh","image"]'
-                ) AND (
-                    json_extract(request.context_json, '$.search_refresh_work_identifier') = ?
-                    OR (? IS NOT NULL AND json_extract(request.context_json,
-                        '$.refreshed_search_run_record_identifier') = ?)
-                )
+                {REFRESH_CHILD_WORK_IDENTIFIERS}
             ), children AS (
                 SELECT id FROM selected
                 UNION
                 SELECT json_extract(work.result_json, '$.extraction_work_identifier')
-                FROM work_items AS work JOIN selected ON selected.id = work.id
+                FROM selected
+                CROSS JOIN work_items AS work ON work.id = selected.id
             )
             SELECT work.error_json, work.result_json, acquisition.value_json
-            FROM work_items AS work JOIN children ON children.id = work.id
+            FROM children
+            CROSS JOIN work_items AS work ON work.id = children.id
             LEFT JOIN records AS image_result ON image_result.object_id =
                 json_extract(work.result_json, '$.image_result_record_identifier')
             LEFT JOIN records AS acquisition ON acquisition.object_id = COALESCE(
@@ -78,9 +75,20 @@ async def refresh_image_failure_reason_counts(
             """,
             (
                 json.dumps(identifiers),
-                work_identifier,
-                checkpoint.get("refreshed_search_run_record_identifier"),
-                checkpoint.get("refreshed_search_run_record_identifier"),
+                *refresh_child_bindings(
+                    work_identifier,
+                    (
+                        run
+                        if isinstance(
+                            run := checkpoint.get("refreshed_search_run_record_identifier"), str
+                        )
+                        else None
+                    ),
+                    (
+                        ("carl", "facebook", "search_refresh", "image"),
+                        ("carl", "ebay", "search_refresh", "image"),
+                    ),
+                ),
             ),
         )
         rows = await cursor.fetchall()

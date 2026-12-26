@@ -237,15 +237,15 @@ async def test_concurrent_failures_keep_tool_names(tmp_path: Path) -> None:
 async def test_preparation_failure_is_logged_once_and_returned_to_caller(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def fail_migration(self: Database) -> None:
-        raise RuntimeError("migration failure")
+    async def fail_validation(self: Database) -> None:
+        raise RuntimeError("validation failure")
 
     path = tmp_path / "mcp-errors.jsonl"
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
-        monkeypatch.setattr(Database, "migrate", fail_migration)
+        monkeypatch.setattr(Database, "validate_schema", fail_validation)
         readiness = _DatabaseReadiness(path)
         await readiness.prepare(database)
-        with pytest.raises(ToolError, match="RuntimeError: migration failure") as raised:
+        with pytest.raises(ToolError, match="RuntimeError: validation failure") as raised:
             await _expected(readiness.wait, error_log_path=path)
     entries = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(entries) == 1

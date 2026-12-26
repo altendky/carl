@@ -12,9 +12,15 @@ from carl.core.facebook import parse_json_blocks
 from carl.core.facebook_search import (
     OverlappingPricePartitionSearchTraversalStrategy,
     PricePartitionSearchTraversalState,
+    SearchTraversalPolicy,
     account_search_elapsed_interval,
     advance_price_partition_search_traversal,
     plan_overlapping_price_partitions,
+)
+from carl.core.facebook_search_lanes import (
+    COLLECT_SEARCH_LANE_WORK_KIND,
+    LaneSearchIdentity,
+    LaneSearchPayload,
 )
 from carl.core.facebook_search_protocol import (
     SearchBootstrapResponseKind,
@@ -46,6 +52,7 @@ from carl.core.facebook_work import (
     PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     SEARCH_ROUTE_DEFINITION_NETWORK_ACTIVITY_KIND,
     SEARCH_SESSION_BOOTSTRAP_NETWORK_ACTIVITY_KIND,
+    SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
     CollectSearchPayload,
     SearchPriceRange,
     facebook_search_network_activity,
@@ -62,6 +69,7 @@ from carl.core.stages import (
     initial_work_stage,
 )
 from carl.core.work import NetworkActivityDefinition, WorkCapability, WorkDefinition
+from carl.core.work_progress import ProgressWait, WorkProgressWatch
 from carl.core.worker import CompletedWork, RetryWork, TerminalFailureWork, WorkOutcome
 from carl.facebook_search_workers import (
     SearchCheckpointDrafts,
@@ -120,6 +128,8 @@ _BOOTSTRAP_PARSE = ("carl", "facebook", "stage", "search", "bootstrap_parse")
 _PARTITION_CAPTURE = ("carl", "facebook", "stage", "search", "partition_capture")
 _PARTITION_PARSE = ("carl", "facebook", "stage", "search", "partition_parse")
 _FINALIZE = ("carl", "facebook", "stage", "search", "finalize")
+_LANE_WAIT = ("carl", "facebook", "stage", "search", "lane_wait")
+_LANE_PREPARE = ("carl", "facebook", "stage", "search", "lane_prepare")
 _PROGRESS_KIND = ("carl", "facebook", "search_stage_progress")
 _NAVIGATION_HEADERS = frozenset(
     {
@@ -210,6 +220,7 @@ class SearchProgress(StrictModel):
     retry_scope: Literal["stack", "independent_session"]
     accounted_at_utc_ns: int = Field(ge=0)
     session_observation: dict[str, JsonValue] | None = None
+    lane: LaneSearchIdentity | None = None
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "SearchProgress":
@@ -224,6 +235,11 @@ class SearchPhasePayload(StrictModel):
     progress_identifier: str = Field(min_length=1)
     checkpoint_identifier: str | None = Field(default=None, min_length=1)
     incarnation: str | None = Field(default=None, min_length=1)
+    lane_resume_phase: Literal["open", "capture"] | None = None
+
+
+class LaneWorkReference(StrictModel):
+    work_item_identifier: str = Field(min_length=1)
 
 
 def _resident_identifier(context: StageAttemptContext) -> str:
@@ -303,6 +319,8 @@ def _next(
     checkpoint_identifier: str | None = None,
     incarnation: str | None = None,
     evidence: SearchCheckpointDrafts | None = None,
+    lane_resume_phase: Literal["open", "capture"] | None = None,
+    progress_wait: ProgressWait | None = None,
 ) -> WaitWork:
     progress = SearchProgress.model_validate_json(progress.model_dump_json())
     progress_identifier = dependencies.new_identifier()
@@ -326,6 +344,7 @@ def _next(
             progress_identifier=progress_identifier,
             checkpoint_identifier=checkpoint_identifier,
             incarnation=incarnation,
+            lane_resume_phase=lane_resume_phase,
         ).model_dump(mode="json"),
         resources=(ResourceRequest(name="http"),)
         if network is not None
@@ -333,11 +352,13 @@ def _next(
         checkpoint_inputs=tuple(inputs),
         network_activity=network,
         resident_session_identifier=_resident_identifier(context),
+        retain_resident_during_dependency_wait=phase == _LANE_WAIT,
     )
     evidence = evidence or SearchCheckpointDrafts(result={})
     return WaitWork(
         continuation=continuation,
-        wait_kind=StageWaitKind.RESOURCE,
+        wait_kind=StageWaitKind.RESOURCE if progress_wait is None else StageWaitKind.DEPENDENCY,
+        progress_wait=progress_wait,
         records=(*evidence.records, record),
         artifacts=evidence.artifacts,
         inputs=evidence.inputs,
@@ -483,6 +504,17 @@ def _factory(dependencies: FacebookSessionStageDependencies, progress: SearchPro
 
 
 def _initial(work: WorkDefinition, identifier: str, operation_identifier: str) -> StageDefinition:
+    if work.kind == COLLECT_SEARCH_LANE_WORK_KIND:
+        return StageDefinition(
+            identifier=identifier,
+            work_item_identifier=work.identifier,
+            operation_identifier=operation_identifier,
+            kind=_LANE_PREPARE,
+            payload=LaneWorkReference(work_item_identifier=work.identifier).model_dump(mode="json"),
+            resources=(ResourceRequest(name="cpu"),),
+            not_before_utc_ns=work.not_before_utc_ns,
+            resident_session_identifier=work.identifier,
+        )
     return initial_work_stage(
         work,
         identifier=identifier,
@@ -494,6 +526,7 @@ def _initial(work: WorkDefinition, identifier: str, operation_identifier: str) -
 
 def _bounded_handler[PayloadT: StrictModel](
     handler: Callable[[PayloadT, StageAttemptContext], Awaitable[StageOutcome]],
+    stage_kind: tuple[str, ...],
 ) -> Callable[[PayloadT, StageAttemptContext], Awaitable[StageOutcome]]:
     async def execute(payload: PayloadT, context: StageAttemptContext) -> StageOutcome:
         try:
@@ -509,10 +542,23 @@ def _bounded_handler[PayloadT: StrictModel](
                 result={"state": "configuration_failed"},
             )
         except (OSError, KeyError, ValueError) as error:
+            traceback = error.__traceback__
+            while traceback is not None and traceback.tb_next is not None:
+                traceback = traceback.tb_next
+            source: dict[str, JsonValue] | None = None
+            if traceback is not None:
+                module = traceback.tb_frame.f_globals.get("__name__")
+                source = {
+                    "module": module if isinstance(module, str) else None,
+                    "function": traceback.tb_frame.f_code.co_name,
+                    "line": traceback.tb_lineno,
+                }
             return TerminalFailureWork(
                 error={
                     "kind": "search_configuration_or_response_failure",
                     "type": type(error).__name__,
+                    "stage_kind": list(stage_kind),
+                    "source": source,
                 },
                 result={"state": "failed"},
             )
@@ -526,8 +572,22 @@ def build_facebook_session_stage_registry(
     components = build_component_registry()
 
     async def prepare(payload: RetainedWorkPayload, context: StageAttemptContext) -> StageOutcome:
-        search = CollectSearchPayload.model_validate_json(encode_json(payload.payload))
-        if payload.work_kind != COLLECT_SEARCH_WORK_KIND:
+        lane = (
+            LaneSearchPayload.model_validate_json(encode_json(payload.payload))
+            if payload.work_kind == COLLECT_SEARCH_LANE_WORK_KIND
+            else None
+        )
+        search = (
+            CollectSearchPayload.model_validate_json(encode_json(payload.payload))
+            if lane is None
+            else lane.search.model_copy(
+                update={
+                    "traversal": SearchTraversalPolicy(maximum_pages=len(lane.local_partitions())),
+                    "retry_attempt_offset": 0,
+                }
+            )
+        )
+        if payload.work_kind not in {COLLECT_SEARCH_WORK_KIND, COLLECT_SEARCH_LANE_WORK_KIND}:
             raise ValueError("Not a retained Facebook search work payload")
         try:
             require_supported_facebook_search_acquisition(search.request, search.traversal_strategy)
@@ -572,7 +632,9 @@ def build_facebook_session_stage_registry(
             attempt=context.attempt,
             policy=search.traversal,
             strategy=strategy,
-            partitions=plan_overlapping_price_partitions(
+            partitions=lane.local_partitions()
+            if lane is not None
+            else plan_overlapping_price_partitions(
                 currency=price.currency,
                 minimum=price.minimum,
                 maximum=price.maximum,
@@ -619,8 +681,81 @@ def build_facebook_session_stage_registry(
             navigation_headers=headers,
             retry_scope=scope,
             accounted_at_utc_ns=dependencies.utc_now_ns(),
+            lane=None if lane is None else lane.identity(),
         )
         return _next(dependencies, context, progress, _ROUTE, evidence=evidence)
+
+    async def prepare_lane(
+        payload: LaneWorkReference, context: StageAttemptContext
+    ) -> StageOutcome:
+        if payload.work_item_identifier != context.work_item_identifier:
+            raise ValueError("Search lane reference does not own its work")
+        work = await dependencies.database.work_definition(payload.work_item_identifier)
+        if work.kind != COLLECT_SEARCH_LANE_WORK_KIND or work.payload_schema_version != 1:
+            raise ValueError("Not a retained Facebook search lane")
+        return await prepare(
+            RetainedWorkPayload(
+                work_kind=work.kind,
+                payload_schema_version=work.payload_schema_version,
+                payload=work.payload,
+            ),
+            context,
+        )
+
+    async def lane_gate(
+        progress: SearchProgress,
+        context: StageAttemptContext,
+        resume: Literal["open", "capture"],
+    ) -> StageOutcome | None:
+        lane = progress.lane
+        if lane is None:
+            return None
+        # Observe before reading the grant: a publication between this read and
+        # installing the watch must wake the continuation rather than be lost.
+        observed = await dependencies.database.work_progress_watermark()
+        (parent,) = await dependencies.database.work_progress((lane.parent_work_identifier,))
+        result = parent.get("result")
+        grant = result.get("parallel_search") if isinstance(result, dict) else None
+        if parent["state"] in {"completed", "terminal_failure", "cancelled", "cancelling"}:
+            return _next(dependencies, context, progress, _FINALIZE)
+        if isinstance(grant, dict) and grant.get("generation") == lane.parent_generation:
+            if grant.get("stopped") is True:
+                return _next(dependencies, context, progress, _FINALIZE)
+            grants = grant.get("grants")
+            if (
+                isinstance(grants, list)
+                and lane.lane_index < len(grants)
+                and grants[lane.lane_index]
+                == lane.original_ordinal(progress.traversal.partitions_processed)
+            ):
+                return None
+        elif isinstance(grant, dict):
+            # An earlier parent's lane may never consume a later generation's
+            # grant or restart a paid bucket under another identity.
+            return _next(dependencies, context, progress, _FINALIZE)
+        return _next(
+            dependencies,
+            context,
+            progress,
+            _LANE_WAIT,
+            lane_resume_phase=resume,
+            progress_wait=ProgressWait(
+                observed_through_revision=observed,
+                watch=WorkProgressWatch(work_identifiers=(lane.parent_work_identifier,)),
+            ),
+        )
+
+    async def lane_wait(payload: SearchPhasePayload, context: StageAttemptContext) -> StageOutcome:
+        progress = await _progress(dependencies.database, payload)
+        resume = payload.lane_resume_phase
+        if resume is None or progress.lane is None:
+            raise ValueError("Search lane wait requires its continuation")
+        blocked = await lane_gate(progress, context, resume)
+        if blocked is not None:
+            return blocked
+        return _next(
+            dependencies, context, progress, _OPEN if resume == "open" else _PARTITION_CAPTURE
+        )
 
     async def admit_route(
         payload: SearchPhasePayload, context: StageAttemptContext
@@ -639,6 +774,9 @@ def build_facebook_session_stage_registry(
         payload: SearchPhasePayload, context: StageAttemptContext
     ) -> StageOutcome:
         progress = await _progress(dependencies.database, payload)
+        blocked = await lane_gate(progress, context, "open")
+        if blocked is not None:
+            return blocked
         try:
             handle = await dependencies.residents.get_or_open(
                 _resident_identifier(context), _factory(dependencies, progress)
@@ -674,6 +812,10 @@ def build_facebook_session_stage_registry(
         progress = progress.model_copy(update={"traversal": state, "accounted_at_utc_ns": now})
         if state.stopping_reason is not None:
             return _next(dependencies, context, progress, _FINALIZE)
+        if not bootstrap:
+            blocked = await lane_gate(progress, context, "capture")
+            if blocked is not None:
+                return blocked
         handle = _peek(dependencies, context)
         if handle is None:
             return _next(dependencies, context, progress, _OPEN)
@@ -890,7 +1032,9 @@ def build_facebook_session_stage_registry(
         acquisition_identifier = dependencies.new_identifier()
         extraction = await run_cpu(
             lambda: extract_search_route_definition(
-                decoded.text, acquisition_record_identifier=acquisition_identifier
+                decoded.text,
+                acquisition_record_identifier=acquisition_identifier,
+                requested_search=_requested(progress),
             )
         )
         effective_url = decoded.terminal_response.get("url")
@@ -902,18 +1046,20 @@ def build_facebook_session_stage_registry(
         handle = _peek(dependencies, context)
         partition = progress.traversal.partitions[progress.traversal.partitions_processed]
         state = progress.traversal
+        facts = None
         if extraction.page is not None and extraction.applied_configuration is not None:
+            facts = traversal_page_facts(
+                extraction.page,
+                interval_elapsed_duration_ns=max(
+                    0, dependencies.utc_now_ns() - progress.accounted_at_utc_ns
+                ),
+                transferred_bytes=decoded.received_content_bytes,
+                decoded_body_bytes=len(decoded.content),
+            )
             state = advance_price_partition_search_traversal(
                 state=state,
                 partition=partition,
-                page=traversal_page_facts(
-                    extraction.page,
-                    interval_elapsed_duration_ns=max(
-                        0, dependencies.utc_now_ns() - progress.accounted_at_utc_ns
-                    ),
-                    transferred_bytes=decoded.received_content_bytes,
-                    decoded_body_bytes=len(decoded.content),
-                ),
+                page=facts,
             ).state
         evidence = build_search_page_checkpoint(
             dependencies=dependencies,
@@ -969,6 +1115,16 @@ def build_facebook_session_stage_registry(
                 "listing_occurrence_records": list(evidence.occurrence_identifiers),
                 "requested_search": _requested(progress).model_dump(mode="json"),
                 "price_partition": partition.model_dump(mode="json"),
+                **(
+                    {
+                        "original_partition_ordinal": progress.lane.original_ordinal(
+                            progress.traversal.partitions_processed
+                        ),
+                        "page_facts": facts.model_dump(mode="json") if facts is not None else None,
+                    }
+                    if progress.lane is not None
+                    else {}
+                ),
             },
         )
         checkpoint = _partition_checkpoint(
@@ -1026,7 +1182,9 @@ def build_facebook_session_stage_registry(
                 ),
                 RecordDraft(
                     identifier=run_identifier,
-                    kind=("carl", "facebook", "search_run"),
+                    kind=("carl", "facebook", "search_run")
+                    if progress.lane is None
+                    else ("carl", "facebook", "search_lane_run"),
                     schema_version=1,
                     value={
                         "search_run_identifier": state.search_run_identifier,
@@ -1059,12 +1217,24 @@ def build_facebook_session_stage_registry(
                 NamedOutput(
                     name=("search", "network_session"), object_identifier=session_identifier
                 ),
-                NamedOutput(name=("search", "run"), object_identifier=run_identifier),
+                NamedOutput(
+                    name=("search", "run") if progress.lane is None else ("search_lane", "run"),
+                    object_identifier=run_identifier,
+                ),
             ),
             result={
                 "state": "complete",
+                **(
+                    {"progress_record_identifier": payload.progress_identifier}
+                    if progress.lane is not None
+                    else {}
+                ),
                 "search_run_identifier": state.search_run_identifier,
-                "search_run_record_identifier": run_identifier,
+                (
+                    "search_run_record_identifier"
+                    if progress.lane is None
+                    else "lane_run_record_identifier"
+                ): run_identifier,
                 "pages_processed": state.partitions_processed,
                 "listing_observations": state.listing_observations,
                 "unique_listings": len(state.unique_listing_identifiers),
@@ -1075,66 +1245,86 @@ def build_facebook_session_stage_registry(
         )
 
     return StageHandlerRegistry(
-        adapters=tuple(
+        adapters=(
+            *(
+                WorkStageAdapter(
+                    WorkCapability(kind=COLLECT_SEARCH_WORK_KIND, payload_schema_version=version),
+                    components.require(COLLECT_FACEBOOK_SEARCH),
+                    _initial,
+                )
+                for version in (
+                    LEGACY_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+                    PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+                    SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+                    COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+                )
+            ),
             WorkStageAdapter(
-                WorkCapability(kind=COLLECT_SEARCH_WORK_KIND, payload_schema_version=version),
+                WorkCapability(kind=COLLECT_SEARCH_LANE_WORK_KIND, payload_schema_version=1),
                 components.require(COLLECT_FACEBOOK_SEARCH),
                 _initial,
-            )
-            for version in (
-                LEGACY_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
-                PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
-                COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
-            )
+            ),
         ),
         handlers=(
+            TypedStageHandler(
+                kind=_LANE_PREPARE,
+                schema_version=1,
+                payload_type=LaneWorkReference,
+                handler=_bounded_handler(prepare_lane, _LANE_PREPARE),
+            ),
+            TypedStageHandler(
+                kind=_LANE_WAIT,
+                schema_version=1,
+                payload_type=SearchPhasePayload,
+                handler=_bounded_handler(lane_wait, _LANE_WAIT),
+            ),
             TypedStageHandler(
                 kind=_ROUTE,
                 schema_version=1,
                 payload_type=SearchPhasePayload,
-                handler=_bounded_handler(admit_route),
+                handler=_bounded_handler(admit_route, _ROUTE),
             ),
             TypedStageHandler(
                 kind=_PREPARE,
                 schema_version=1,
                 payload_type=RetainedWorkPayload,
-                handler=_bounded_handler(prepare),
+                handler=_bounded_handler(prepare, _PREPARE),
             ),
             TypedStageHandler(
                 kind=_OPEN,
                 schema_version=1,
                 payload_type=SearchPhasePayload,
-                handler=_bounded_handler(open_session),
+                handler=_bounded_handler(open_session, _OPEN),
             ),
             TypedStageHandler(
                 kind=_BOOTSTRAP_CAPTURE,
                 schema_version=1,
                 payload_type=SearchPhasePayload,
-                handler=_bounded_handler(bootstrap_capture),
+                handler=_bounded_handler(bootstrap_capture, _BOOTSTRAP_CAPTURE),
             ),
             TypedStageHandler(
                 kind=_BOOTSTRAP_PARSE,
                 schema_version=1,
                 payload_type=SearchPhasePayload,
-                handler=_bounded_handler(bootstrap_parse),
+                handler=_bounded_handler(bootstrap_parse, _BOOTSTRAP_PARSE),
             ),
             TypedStageHandler(
                 kind=_PARTITION_CAPTURE,
                 schema_version=1,
                 payload_type=SearchPhasePayload,
-                handler=_bounded_handler(partition_capture),
+                handler=_bounded_handler(partition_capture, _PARTITION_CAPTURE),
             ),
             TypedStageHandler(
                 kind=_PARTITION_PARSE,
                 schema_version=1,
                 payload_type=SearchPhasePayload,
-                handler=_bounded_handler(partition_parse),
+                handler=_bounded_handler(partition_parse, _PARTITION_PARSE),
             ),
             TypedStageHandler(
                 kind=_FINALIZE,
                 schema_version=1,
                 payload_type=SearchPhasePayload,
-                handler=_bounded_handler(finalize),
+                handler=_bounded_handler(finalize, _FINALIZE),
             ),
         ),
     )

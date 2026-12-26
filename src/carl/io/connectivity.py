@@ -1,14 +1,20 @@
 """Durable, fenced outage pause with unbilled direct connectivity probes."""
 
+from __future__ import annotations
+
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import anyio
 
 from carl.core.json import encode_json
 from carl.core.models import JsonValue
+from carl.io import retry_history
 from carl.io.cleanup import shielded_cleanup
-from carl.io.sqlite import Database
+
+if TYPE_CHECKING:
+    from carl.io.sqlite import Database
 
 PROBE_INTERVAL_NS = 30_000_000_000
 PROBE_LEASE_NS = 15_000_000_000
@@ -46,22 +52,8 @@ async def probe_internet_connectivity() -> dict[str, JsonValue]:
 
 
 async def work_retry_budget(database: Database, identifier: str) -> tuple[tuple[int, ...], int]:
-    async with database._connections.reader() as connection:  # pyright: ignore[reportPrivateUsage]
-        cursor = await connection.execute(
-            """
-            SELECT json_extract(data_json, '$.attempt'),
-                   json_extract(data_json, '$.retry_budget_start_attempt')
-            FROM work_events WHERE work_item_id = ? AND (
-                json_extract(data_json, '$.reason.kind') = 'connectivity_outage'
-                OR json_extract(data_json, '$.retry_budget_start_attempt') IS NOT NULL
-            ) ORDER BY sequence
-            """,
-            (identifier,),
-        )
-        rows = await cursor.fetchall()
-    return (
-        tuple(row[0] for row in rows if isinstance(row[0], int)),
-        max((row[1] for row in rows if isinstance(row[1], int)), default=0),
+    return await database._connections.run_read(  # pyright: ignore[reportPrivateUsage]
+        retry_history.read_work_retry_budget, identifier
     )
 
 

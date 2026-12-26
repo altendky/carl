@@ -4,6 +4,8 @@
 # pyright: reportPrivateUsage=false
 
 import hashlib
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import cast
 
@@ -332,7 +334,7 @@ async def test_failed_bulk_publication_rolls_back_earlier_refresh_and_insert(
 
 
 async def test_readiness_page_sql_calls_do_not_grow_per_offered_work(
-    tmp_path: Path, request: pytest.FixtureRequest
+    tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     counts: dict[int, int] = {}
     for size in (1, 32, 256):
@@ -344,13 +346,23 @@ async def test_readiness_page_sql_calls_do_not_grow_per_offered_work(
                 await _enable(database)
             original = database._connections._writer
             counter = _CountingWriter(original)
-            database._connections._writer = cast(AsyncConnection, cast(object, counter))
-            try:
+            writer = database._connections.writer
+
+            @asynccontextmanager
+            async def counted_writer(
+                counter: _CountingWriter = counter,
+                writer: Callable[[], AbstractAsyncContextManager[AsyncConnection]] = writer,
+            ) -> AsyncGenerator[AsyncConnection]:
+                # Keep physical connection ownership and cursor cleanup on the real writer.
+                async with writer() as connection:
+                    assert connection is counter.connection
+                    yield cast(AsyncConnection, cast(object, counter))
+
+            with monkeypatch.context() as patch:
+                patch.setattr(database._connections, "writer", counted_writer)
                 await database.offer_fair_dispatch_candidates(
                     scope=SCOPE, work_identifiers=identifiers, now_utc_ns=NOW
                 )
-            finally:
-                database._connections._writer = original
             assert tuple(await _offers(database)) == identifiers
             assert await database.fair_admissions(SCOPE) == ()
             counts[size] = len(counter.statements)

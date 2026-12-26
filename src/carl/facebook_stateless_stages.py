@@ -47,6 +47,7 @@ from carl.facebook_workers import (
     FacebookWorkerDependencies,
     build_component_registry,
     build_facebook_worker_registry,
+    item_acquisition_candidates,
     item_acquisition_failure_outcome,
     item_acquisition_outcome,
     prepare_item_collection,
@@ -90,6 +91,7 @@ _PREPARE = ("carl", "facebook", "stage", "image", "prepare")
 _CAPTURE = ("carl", "facebook", "stage", "image", "capture")
 _PUBLISH = ("carl", "facebook", "stage", "image", "publish")
 _ITEM_PREPARE = ("carl", "facebook", "stage", "item", "prepare")
+_ITEM_REUSE_CHECK = ("carl", "facebook", "stage", "item", "reuse_check")
 _ITEM_CAPTURE = ("carl", "facebook", "stage", "item", "capture")
 _ITEM_PUBLISH = ("carl", "facebook", "stage", "item", "publish")
 
@@ -186,7 +188,7 @@ def _initial(kind: tuple[str, ...]) -> Callable[[WorkDefinition, str, str], Stag
             identifier=identifier,
             operation_identifier=operation,
             kind=kind,
-            resources=(ResourceRequest(name="cpu"),),
+            resources=() if kind == _ITEM_PREPARE else (ResourceRequest(name="cpu"),),
         )
 
     return initial
@@ -512,9 +514,33 @@ def build_facebook_stateless_stage_registry(
         if payload.work_kind != COLLECT_ITEM_WORK_KIND:
             raise ValueError("Not a retained Facebook detail collection")
         item = CollectItemPayload.model_validate_json(encode_json(payload.payload))
+        if await item_acquisition_candidates(item, context, item_dependencies):
+            return WaitWork(
+                continuation=StageDefinition(
+                    identifier=dependencies.new_identifier(),
+                    work_item_identifier=context.work_item_identifier,
+                    operation_identifier=context.operation_identifier,
+                    kind=_ITEM_REUSE_CHECK,
+                    payload=payload.model_dump(mode="json"),
+                    resources=(ResourceRequest(name="cpu"),),
+                ),
+                wait_kind=StageWaitKind.RESOURCE,
+                result={"state": "waiting_for_item_reuse_check"},
+            )
+        return item_capture_wait(item, context)
+
+    async def item_reuse_check(
+        payload: RetainedWorkPayload, context: StageAttemptContext
+    ) -> StageOutcome:
+        if payload.work_kind != COLLECT_ITEM_WORK_KIND:
+            raise ValueError("Not a retained Facebook detail collection")
+        item = CollectItemPayload.model_validate_json(encode_json(payload.payload))
         reused = await prepare_item_collection(item, context, item_dependencies)
         if reused is not None:
             return reused
+        return item_capture_wait(item, context)
+
+    def item_capture_wait(item: CollectItemPayload, context: StageAttemptContext) -> StageOutcome:
         try:
             if dependencies.item_acquirer is None and dependencies.item_session_factory is None:
                 loaded = load_configuration(dependencies.directories.configuration_file)
@@ -782,6 +808,12 @@ def build_facebook_stateless_stage_registry(
             handler=item_prepare,
         ),
         TypedStageHandler(
+            kind=_ITEM_REUSE_CHECK,
+            schema_version=1,
+            payload_type=RetainedWorkPayload,
+            handler=item_reuse_check,
+        ),
+        TypedStageHandler(
             kind=_ITEM_CAPTURE,
             schema_version=1,
             payload_type=CaptureItemPayload,
@@ -822,7 +854,12 @@ def build_facebook_stateless_stage_registry(
     for handler in facebook_registry.handlers:
         if handler.capability.kind == COLLECT_ITEM_WORK_KIND:
             adapters.append(
-                WorkStageAdapter(handler.capability, handler.component, _initial(_ITEM_PREPARE))
+                WorkStageAdapter(
+                    handler.capability,
+                    handler.component,
+                    _initial(_ITEM_PREPARE),
+                    initial_resources=(),
+                )
             )
         elif handler.capability.kind == EXTRACT_ITEM_WORK_KIND:
             adapter, stage_handler = _cpu_adapter(handler)

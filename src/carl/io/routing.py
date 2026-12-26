@@ -49,6 +49,10 @@ class ConfiguredTravelService:
             result = await self.queries.run((), mode="origin_identity")
             return result.origin_identity or "routing_configuration_unavailable"
 
+    async def cached_origin_identity(self) -> str | None:
+        async with self.lock:
+            return await self.queries.cached_origin_identity()
+
     async def estimate_many(
         self, destinations: Sequence[TravelDestination]
     ) -> tuple[TravelEstimate, ...]:

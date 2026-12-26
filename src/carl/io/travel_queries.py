@@ -386,6 +386,13 @@ class TravelQueries:
             metrics = await self.osrm_router.estimates(action.origin, destinations)
         return MatrixObserved(action_id=action.action_id, metrics=metrics)
 
+    async def cached_origin_identity(self) -> str | None:
+        """Resolve only configuration and existing cache entries, never providers."""
+
+        state = start_travel(await self.snapshot(), (), mode="origin_identity")
+        step = await self.advance(state)
+        return step.action.origin_identity if isinstance(step.action, Complete) else None
+
     async def run(
         self,
         destinations: Sequence[TravelDestination],

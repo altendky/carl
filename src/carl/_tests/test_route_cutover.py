@@ -302,7 +302,9 @@ async def test_database_cutover_rejects_live_lease_without_partial_changes(tmp_p
         await _enqueue(database, definition)
         claimed = await database.claim_work(
             supported_capabilities=(
-                WorkCapability(kind=definition.kind, payload_schema_version=3),
+                WorkCapability(
+                    kind=definition.kind, payload_schema_version=definition.payload_schema_version
+                ),
             ),
             worker_identifier="worker",
             lease_token="lease",
@@ -334,7 +336,9 @@ async def test_database_cutover_recovers_expired_lease_without_consuming_attempt
         await _enqueue(database, definition)
         claimed = await database.claim_work(
             supported_capabilities=(
-                WorkCapability(kind=definition.kind, payload_schema_version=3),
+                WorkCapability(
+                    kind=definition.kind, payload_schema_version=definition.payload_schema_version
+                ),
             ),
             worker_identifier="worker",
             lease_token="lease",

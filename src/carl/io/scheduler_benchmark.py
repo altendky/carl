@@ -1,5 +1,8 @@
 """Synthetic offline workloads composed through the real durable worker runtime."""
 
+# This fixture observes actual coordinator grants and private evidence milestones.
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import hashlib
@@ -54,7 +57,6 @@ from carl.core.models import (
     StrictModel,
 )
 from carl.core.pipeline import SEARCH_PIPELINE_WORK_KIND
-from carl.core.resources import ResourceRequest
 from carl.core.stages import StageDefinition
 from carl.core.work import SchedulingScope, SchedulingScopeKind, WorkDefinition, WorkRequester
 from carl.core.work_progress import WorkProgressWatch
@@ -64,12 +66,15 @@ from carl.facebook_analysis_workers import REGISTER_PRODUCT_GUIDE, build_analysi
 from carl.facebook_stateless_stages import FacebookStatelessStageDependencies
 from carl.io.claude import ClaudeCli
 from carl.io.httpx import DirectHttpxAcquirer
+from carl.io.logical_execution_storage import LogicalExecutionStorage
+from carl.io.logical_runner import LogicalRunner
+from carl.io.logical_runtime import LogicalRuntime
+from carl.io.logical_scheduler import LogicalScheduler, LogicalTask
 from carl.io.paths import CarlDirectories
 from carl.io.provenance import collect_code_provenance_async
 from carl.io.resource_permits import current_resource_manager, run_cpu
 from carl.io.sqlite import Database
 from carl.io.stage_workers import StageHandlerRegistry
-from carl.io.stages import stage_manager
 from carl.io.worker import TypedWorkHandler, WorkHandlerRegistry
 from carl.stateless_stages import build_stateless_stage_registry
 from carl.work_runtime import RuntimeComposition, managed_worker_pool
@@ -122,9 +127,42 @@ class _State:
     peak: dict[str, int] = field(default_factory=dict)
     checks: list[str] = field(default_factory=list)
     counters: dict[str, int] = field(default_factory=dict)
+    scheduler: LogicalScheduler | None = None
+    fair_turns: list[SchedulingContext] = field(default_factory=list)
+    runtime: LogicalRuntime | None = None
+    publication_held: bool = False
 
     def now(self) -> int:
         return time_ns() + self.offset_ns
+
+    def runtime_ready(self, runtime: LogicalRuntime) -> None:
+        self.runtime = runtime
+        self.scheduler = runtime.scheduler
+        available = runtime.phase_available
+
+        def phase_available(definition: StageDefinition) -> bool:
+            return not (
+                self.publication_held and definition.kind[-2:] == ("image", "publish")
+            ) and (available is None or available(definition))
+
+        runtime.phase_available = phase_available
+        if self.config.scenario == BenchmarkScenario.REQUESTER_FAIRNESS:
+            charge = runtime.scheduler._charge
+
+            def observed(task: LogicalTask) -> None:
+                charge(task)
+                if task.identifier.startswith("control-"):
+                    self.fair_turns.append(task.scheduling)
+
+            runtime.scheduler._charge = observed
+
+    def advance_clock(self, delta_ns: int) -> None:
+        self.offset_ns += delta_ns
+        assert self.runtime is not None
+        if not self.runtime.policy.available:
+            _ = self.runtime.policy.request()
+        self.runtime._wake.set()
+        self.runtime.scheduler.wake()
 
     async def probe(self) -> dict[str, JsonValue]:
         self.probe_entered.set()
@@ -521,11 +559,20 @@ async def _terminal(database: Database, identifiers: tuple[str, ...]) -> list[di
     return rows
 
 
-async def _outage_checkpointed(database: Database, identifiers: tuple[str, ...], now: int) -> bool:
+async def _outage_checkpointed(
+    database: Database, identifiers: tuple[str, ...], now: int, state: _State
+) -> bool:
     # The probe callback runs before its durable decision and connectivity
     # reviews finish. Advance the fixture clock only after every image has
     # published its retry deadline or is blocked at network admission.
-    async with database._connections.reader() as connection:  # pyright: ignore[reportPrivateUsage]
+    scheduler = state.scheduler
+    assert scheduler is not None
+    queued_http = [
+        task.identifier
+        for task in scheduler.ready_tasks
+        if any(resource.name == "http" for resource in task.resources)
+    ]
+    async with database._connections.reader() as connection:
         row = await (
             await connection.execute(
                 """
@@ -536,29 +583,20 @@ async def _outage_checkpointed(database: Database, identifiers: tuple[str, ...],
                 ) AND (
                     SELECT count(*) FROM json_each(?) AS requested
                     JOIN work_items AS work ON work.id=requested.value
-                    LEFT JOIN work_stages AS stage ON stage.work_item_id=work.id
-                        AND stage.state IN ('pending','running')
+                    LEFT JOIN logical_executions AS execution ON execution.work_item_id=work.id
                     WHERE (
                         work.state IN ('completed','terminal_failure','cancelled')
-                        AND stage.id IS NULL
+                        AND coalesce(execution.state,'')!='active'
                     ) OR (
-                        work.state='pending' AND stage.id IS NULL
+                        work.state='pending' AND coalesce(execution.state,'')!='active'
                         AND json_extract(work.result_json,'$.state')='waiting_for_connectivity'
                         AND work.eligible_at_utc_ns>?
                     ) OR (
-                        work.state IN ('pending','leased') AND stage.state='pending'
-                        AND stage.wait_kind='connectivity' AND stage.eligible_at_utc_ns>?
-                        AND (
-                            json_extract(stage.definition_json,'$.network_activity') IS NOT NULL
-                            OR EXISTS (
-                                SELECT 1 FROM json_each(stage.definition_json,'$.resources')
-                                WHERE json_extract(value,'$.name')='http'
-                            )
-                        )
+                        execution.state='active' AND work.id IN (SELECT value FROM json_each(?))
                     )
                 )=?
                 """,
-                (encode_json(list(identifiers)), now, now, len(identifiers)),
+                (encode_json(list(identifiers)), now, encode_json(queued_http), len(identifiers)),
             )
         ).fetchone()
     return row is not None and row[0] == 1
@@ -567,21 +605,56 @@ async def _outage_checkpointed(database: Database, identifiers: tuple[str, ...],
 async def _scalar(database: Database, statement: str) -> int:
     # This benchmark owns the entire synthetic database. Only bounded scalar
     # lifecycle/cost measurements cross this private adapter boundary.
-    async with database._connections.reader() as connection:  # pyright: ignore[reportPrivateUsage]
+    async with database._connections.reader() as connection:
         row = await (await connection.execute(statement)).fetchone()
     assert row is not None and isinstance(row[0], int)
     return row[0]
 
 
 async def _sample(database: Database, state: _State) -> None:
+    while True:
+        _ = await _sample_once(database, state)
+        await anyio.sleep(0.01)
+
+
+async def _sample_once(database: Database, state: _State) -> dict[str, int]:
     manager = current_resource_manager()
     assert manager is not None
-    while True:
-        held = await database.resource_occupancy(manager.scope)
-        for name, units in held.items():
-            _check(units <= manager.capacities[name], "capacity_exceeded")
-            state.peak[name] = max(state.peak.get(name, 0), units)
-        await anyio.sleep(0.01)
+    held = await _occupancy(database, state)
+    for name, units in held.items():
+        if state.scheduler is not None and name in state.scheduler.unmetered_resources:
+            counter = f"unmetered_{name}_peak_units"
+            state.counters[counter] = max(state.counters.get(counter, 0), units)
+            continue
+        _check(units <= manager.capacities[name], "capacity_exceeded")
+        state.peak[name] = max(state.peak.get(name, 0), units)
+    return held
+
+
+async def _occupancy(database: Database, state: _State) -> dict[str, int]:
+    manager = current_resource_manager()
+    assert manager is not None
+    if state.scheduler is not None:
+        return {
+            name: units
+            for name, units in state.scheduler.occupied.items()
+            if name in manager.capacities
+        }
+    return await database.resource_occupancy(manager.scope)
+
+
+@asynccontextmanager
+async def _hold_image_publication(state: _State) -> AsyncGenerator[None]:
+    # CPU is intentionally unmetered in production. Hold only the fixture's
+    # image publication phases so checkpoint/restart verification is explicit.
+    assert state.runtime is not None and not state.publication_held
+    state.publication_held = True
+    try:
+        yield
+    finally:
+        state.publication_held = False
+        state.runtime._wake.set()
+        state.runtime.scheduler.wake()
 
 
 @asynccontextmanager
@@ -605,7 +678,7 @@ async def _vm_measurement(database: Database, state: _State) -> AsyncGenerator[N
         steps += 1
         return False
 
-    connections = (database._connections._writer, *database._connections._readers)  # pyright: ignore[reportPrivateUsage]
+    connections = (database._connections._writer, *database._connections._readers)
     for connection in connections:
         await connection.set_progress_handler(progress, nsteps=1, id="benchmark-vm")
     try:
@@ -646,7 +719,13 @@ async def _verify_images(
 async def _sleepers(database: Database, count: int) -> None:
     async def ready() -> bool:
         return (
-            await _scalar(database, "SELECT count(*) FROM progress_wait_builds WHERE state='armed'")
+            await _scalar(
+                database,
+                """SELECT count(*) FROM logical_executions AS execution
+                WHERE execution.state='active' AND execution.work_item_id LIKE 'parent-%'
+                  AND json_extract(execution.resume_json,'$.wait_kind')='dependency'
+                  AND json_extract(execution.resume_json,'$.progress_wait.observed_through_revision')>=coalesce((SELECT revision FROM work_progress_revisions WHERE work_id='source'),0)""",
+            )
             == count
         )
 
@@ -681,7 +760,7 @@ async def _progress_profile(
         baseline = sum(state.parent_calls.values())
         started = perf_counter_ns()
         if state.config.mode == BenchmarkMode.VERIFY:
-            state.offset_ns += 60_000_000_000
+            state.advance_clock(60_000_000_000)
         async with _vm_measurement(database, state):
             await anyio.sleep(1.1)
         _check(sum(state.parent_calls.values()) == baseline, "idle_parent_reexecuted")
@@ -689,62 +768,62 @@ async def _progress_profile(
         state.counters["timed_parent_executions"] = 0
         state.checks.append("idle_roots_do_not_execute")
         return started, perf_counter_ns()
-    await database.register_stage(
-        StageDefinition(
-            identifier="source-stage",
-            work_item_identifier="source",
-            operation_identifier="source-operation",
-            kind=("carl", "benchmark", "source"),
-            payload=None,
-        ),
-        created_at_utc_ns=state.now(),
-    )
-    async with stage_manager(database).admit(
-        "source-stage",
+    storage = LogicalExecutionStorage(database._connections)
+    parent = await storage.load("parent-0")
+    assert parent is not None
+    execution = await storage.begin_attempt(
+        work_item_identifier="source",
+        operation_identifier="source-operation",
+        token=str(uuid4()),
+        owner_identifier=parent.execution.owner_identifier,
+        owner_epoch=parent.execution.owner_epoch,
+        command_identifier=str(uuid4()),
         component=_CONTROL,
         provenance=state.provenance,
         invocation={"synthetic_benchmark": True},
-    ) as admission:
-        assert admission.execution is not None
-        execution = admission.execution
+        now_utc_ns=state.now(),
+    )
 
-        async def tick(ordinal: int) -> None:
-            await database.publish_leased_operation_checkpoint(
-                work_item_identifier="source",
-                lease_token=execution.lease.token,
-                worker_identifier=execution.lease.work_lease.worker_identifier,
-                utc_now_ns=state.now,
-                operation_id="source-operation",
-                records=(),
-                artifacts=(),
-                outputs=(),
-                checkpoint_result={"tick": ordinal},
+    async def tick(ordinal: int) -> None:
+        nonlocal execution
+        execution = await storage.checkpoint(
+            execution,
+            command_identifier=str(uuid4()),
+            result={"tick": ordinal},
+            resume_descriptor=None,
+            now_utc_ns=state.now(),
+        )
+
+        async def reacted() -> bool:
+            return (
+                all(value >= ordinal + 1 for value in state.parent_calls.values())
+                and len(state.parent_calls) == count
             )
 
-            async def reacted() -> bool:
-                return (
-                    all(value >= ordinal + 1 for value in state.parent_calls.values())
-                    and len(state.parent_calls) == count
-                )
+        await _until(reacted)
+        await _sleepers(database, count)
 
-            await _until(reacted)
-            await _sleepers(database, count)
-
-        for ordinal in range(1, state.config.history_rounds + 1):
-            await tick(ordinal)
-        state.counters["inactive_members_before"] = await _scalar(
-            database,
-            "SELECT count(*) FROM progress_wait_members m JOIN progress_wait_builds b ON b.id=m.build_id WHERE b.state='inactive'",
-        )
-        before = sum(state.parent_calls.values())
-        started = perf_counter_ns()
-        async with _vm_measurement(database, state):
-            await tick(state.config.history_rounds + 1)
-        ended = perf_counter_ns()
-        state.counters["timed_parent_executions"] = sum(state.parent_calls.values()) - before
-        state.counters["live_consumers"] = count
-        state.checks.append("historical_memberships_preserve_live_wakes")
-        await execution.apply(CompletedWork(result={"synthetic_control": "completed"}))
+    for ordinal in range(1, state.config.history_rounds + 1):
+        await tick(ordinal)
+    state.counters["historical_checkpoints_before"] = await _scalar(
+        database,
+        "SELECT count(*)-count(DISTINCT work_item_id) FROM logical_execution_commands WHERE work_item_id LIKE 'parent-%'",
+    )
+    before = sum(state.parent_calls.values())
+    started = perf_counter_ns()
+    async with _vm_measurement(database, state):
+        await tick(state.config.history_rounds + 1)
+    ended = perf_counter_ns()
+    state.counters["timed_parent_executions"] = sum(state.parent_calls.values()) - before
+    state.counters["live_consumers"] = count
+    state.checks.append("historical_checkpoints_preserve_live_wakes")
+    _ = await storage.settle(
+        execution,
+        command_identifier=str(uuid4()),
+        outcome="completed",
+        result={"synthetic_control": "completed"},
+        now_utc_ns=state.now(),
+    )
     return started, ended
 
 
@@ -774,7 +853,13 @@ async def _run_iteration(
         state.outage = scenario == BenchmarkScenario.OUTAGE_AND_PACING
         gate = anyio.Event()
         composition = RuntimeComposition(
-            directories, state.stateless, state.probe, state.now, state.coordinators, gate
+            directories,
+            state.stateless,
+            state.probe,
+            state.now,
+            state.coordinators,
+            gate,
+            runtime_ready=state.runtime_ready,
         )
         manager = current_resource_manager()
         assert manager is not None
@@ -809,6 +894,7 @@ async def _run_iteration(
                     claude=_OfflineClaude(state=state),
                     composition=composition,
                 ):
+                    _ = await _occupancy(database, state)
                     setup_ns = perf_counter_ns() - setup_started
                     if scenario in {
                         BenchmarkScenario.IDLE_PROGRESS_ROOTS,
@@ -827,6 +913,11 @@ async def _run_iteration(
                                 )
 
                             await _until(saturated)
+                            _check(
+                                (await _sample_once(database, state)).get("analysis", 0)
+                                == min(config.items, capacities["analysis"]),
+                                "analysis_capacity_not_saturated",
+                            )
                             _ = (root / "children" / "release").write_text("release")
                             state.checks.append("real_supervised_analysis_capacity")
                         if scenario == BenchmarkScenario.OUTAGE_AND_PACING:
@@ -842,73 +933,55 @@ async def _run_iteration(
                                         database,
                                         tuple(definition.identifier for definition in definitions),
                                         state.now(),
+                                        state,
                                     )
 
                                 await _until(outage_checkpointed)
                             state.outage = False
                             if config.mode == BenchmarkMode.VERIFY:
-                                state.offset_ns += 31_000_000_000
+                                state.advance_clock(31_000_000_000)
                         if scenario == BenchmarkScenario.CPU_DECODE_PRESSURE:
                             await state.entered_http.wait()
-                            held, release_cpu = anyio.Event(), anyio.Event()
-
-                            async def hold_cpu() -> None:
-                                async with manager.admit(
-                                    ResourceRequest(name="cpu", units=capacities["cpu"])
-                                ):
-                                    held.set()
-                                    await release_cpu.wait()
-
                             if config.mode == BenchmarkMode.VERIFY:
-                                async with anyio.create_task_group() as holders:
-                                    _ = holders.start_soon(hold_cpu)
-                                    try:
-                                        await held.wait()
-                                        state.http_gate.set()
+                                async with _hold_image_publication(state):
+                                    state.http_gate.set()
 
-                                        async def checkpointed() -> bool:
-                                            return (
-                                                state.closed_http > 0
-                                                and state.active_http == 0
-                                                and (
-                                                    await database.resource_occupancy(manager.scope)
-                                                ).get("http", 0)
-                                                == 0
-                                            )
+                                    async def checkpointed() -> bool:
+                                        if state.active_http or (
+                                            await _occupancy(database, state)
+                                        ).get("http", 0):
+                                            return False
+                                        store = LogicalExecutionStorage(database._connections)
+                                        snapshot = await store.load(definitions[0].identifier)
+                                        return (
+                                            snapshot is not None
+                                            and snapshot.resume_descriptor is not None
+                                            and LogicalRunner.resume_stage(snapshot).kind[-2:]
+                                            == ("image", "publish")
+                                        )
 
-                                        await _until(checkpointed)
-                                        _check(
-                                            (await database.resource_occupancy(manager.scope)).get(
-                                                "http", 0
-                                            )
-                                            == 0,
-                                            "http_retained_during_cpu_wait",
-                                        )
-                                        await _enqueue(
-                                            database, state, [_control_work("unrelated")]
-                                        )
-                                        _ = await _terminal(database, ("unrelated",))
-                                        state.checks.append(
-                                            "no_http_or_metadata_starvation_during_cpu_wait"
-                                        )
-                                    finally:
-                                        release_cpu.set()
+                                    await _until(checkpointed)
+                                    _check(
+                                        (await _occupancy(database, state)).get("http", 0) == 0,
+                                        "http_retained_during_publication_wait",
+                                    )
+                                    await _enqueue(database, state, [_control_work("unrelated")])
+                                    _ = await _terminal(database, ("unrelated",))
+                                    state.checks.append(
+                                        "no_http_or_metadata_starvation_during_publication_wait"
+                                    )
+                                    state.checks.append("image_publication_explicitly_gated")
                         rows = await _terminal(
                             database, tuple(definition.identifier for definition in definitions)
                         )
                         ended = perf_counter_ns()
                         if scenario == BenchmarkScenario.REQUESTER_FAIRNESS:
-                            turns = sorted(
-                                await database.fair_admissions(manager.scope, limit=1000),
-                                key=lambda turn: turn.sequence,
-                            )
+                            turns = state.fair_turns
+                            _check(len(turns) == len(definitions), "fair_turn_observation_missing")
                             remaining_bg = sum(index % 4 == 3 for index in range(len(definitions)))
                             streak = 0
                             for turn in turns:
-                                if (
-                                    turn.scheduling.service_class
-                                    == SchedulingServiceClass.BACKGROUND
-                                ):
+                                if turn.service_class == SchedulingServiceClass.BACKGROUND:
                                     remaining_bg -= 1
                                     streak = 0
                                 else:
@@ -921,9 +994,7 @@ async def _run_iteration(
                 cleanup_started = ended
             finally:
                 sampling.cancel_scope.cancel()
-        _check(
-            await database.resource_occupancy(manager.scope) == {}, "physical_capacity_not_released"
-        )
+        _check(await _occupancy(database, state) == {}, "physical_capacity_not_released")
         await _verify_images(database, state, rows)
         failed = sum(row["state"] == "terminal_failure" for row in rows)
         cancelled = sum(row["state"] == "cancelled" for row in rows)
@@ -994,7 +1065,13 @@ async def _cancel_iteration(
         await _enqueue(database, state, [definitions[0], definitions[-1]])
         gate = anyio.Event()
         composition = RuntimeComposition(
-            directories, state.stateless, state.probe, state.now, state.coordinators, gate
+            directories,
+            state.stateless,
+            state.probe,
+            state.now,
+            state.coordinators,
+            gate,
+            runtime_ready=state.runtime_ready,
         )
         manager = current_resource_manager()
         assert manager is not None
@@ -1002,7 +1079,7 @@ async def _cancel_iteration(
         held, release = anyio.Event(), anyio.Event()
 
         async def hold() -> None:
-            async with manager.admit(ResourceRequest(name="cpu", units=capacities["cpu"])):
+            async with _hold_image_publication(state):
                 held.set()
                 await release.wait()
 
@@ -1028,14 +1105,15 @@ async def _cancel_iteration(
                     state.http_gate.set()
 
                     async def captured() -> bool:
-                        snapshot = await database.work_dispatch_snapshot("image-0")
-                        if snapshot.active_stage_identifier is None:
+                        snapshot = await LogicalExecutionStorage(database._connections).load(
+                            "image-0"
+                        )
+                        if snapshot is None or snapshot.resume_descriptor is None:
                             return False
-                        stage = await database.stage(snapshot.active_stage_identifier)
+                        stage = LogicalRunner.resume_stage(snapshot)
                         return (
                             stage.kind[-1] == "publish"
-                            and (await database.resource_occupancy(manager.scope)).get("http", 0)
-                            == 0
+                            and (await _occupancy(database, state)).get("http", 0) == 0
                         )
 
                     await _until(captured)
@@ -1049,16 +1127,14 @@ async def _cancel_iteration(
                         requested_at_utc_ns=state.now(),
                     )
                 # Pool cancellation kills/reaps the real gated analysis child.
-                held_units = await database.resource_occupancy(manager.scope)
+                held_units = await _occupancy(database, state)
                 _check(
                     held_units.get("analysis", 0) == 0 and held_units.get("http", 0) == 0,
                     "cancel_cleanup_incomplete",
                 )
             finally:
                 release.set()
-        _check(
-            await database.resource_occupancy(manager.scope) == {}, "old_runtime_capacity_retained"
-        )
+        _check(await _occupancy(database, state) == {}, "old_runtime_capacity_retained")
         await stack.aclose()
         database = await stack.enter_async_context(
             Database.managed(directories.database_file, resource_capacities=config.capacities)
@@ -1089,7 +1165,7 @@ async def _cancel_iteration(
         active_manager = current_resource_manager()
         assert active_manager is not None
         _check(
-            await database.resource_occupancy(active_manager.scope) == {},
+            await _occupancy(database, state) == {},
             "restarted_runtime_capacity_retained",
         )
         await _verify_images(database, state, rows)
@@ -1173,5 +1249,6 @@ async def run_scheduler_benchmark(
             "resident_and_native_engines_not_exercised",
             "database_and_coordination_scope_local",
             "no_paid_provider_measurements",
+            "production_cpu_unmetered",
         ),
     )

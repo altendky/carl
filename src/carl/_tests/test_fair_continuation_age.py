@@ -20,7 +20,9 @@ from carl._tests.test_stage_storage import NOW, _claim, _definition, _release_re
 from carl._tests.test_work_progress_storage import _checkpoint, _setup_shared
 from carl.core.resources import ResourceRequest
 from carl.core.stages import StageAttemptContext, StageDefinition, StageWaitKind, WaitWork
+from carl.core.work import WorkDefinition
 from carl.core.worker import CompletedWork, RetryWork
+from carl.io.logical_execution_storage import LogicalExecutionStorage
 from carl.io.network_activity import network_activity_definition
 from carl.io.sqlite import Database
 from carl.io.stages import stage_manager
@@ -63,20 +65,26 @@ async def test_publish_runs_before_old_same_root_initial_backlog_drains(
         initialize=True,
         resource_capacities={"cpu": 1, "http": 1, "analysis": 1},
     ) as database:
-        work = await harness.enqueue(database, "downloaded", owner, resource="http")
-        capture = harness.initial(work, "capture-downloaded", "operation-downloaded")
-        capture = capture.model_copy(
-            update={
-                "network_activity": network_activity_definition(
-                    identifier="network-downloaded",
-                    kind=("test", "image", "capture"),
-                    operation_identifier=capture.operation_identifier,
-                    network_session_identifier="session-downloaded",
-                    network_path=("test", "offline"),
+        await harness.enqueue(database, "downloaded", owner, resource="http")
+        original_initial = harness.initial
+
+        def initial(work: WorkDefinition, identifier: str, operation: str) -> StageDefinition:
+            definition = original_initial(work, identifier, operation)
+            if work.identifier == "downloaded":
+                definition = definition.model_copy(
+                    update={
+                        "network_activity": network_activity_definition(
+                            identifier="network-downloaded",
+                            kind=("test", "image", "capture"),
+                            operation_identifier=operation,
+                            network_session_identifier="session-downloaded",
+                            network_path=("test", "offline"),
+                        )
+                    }
                 )
-            }
-        )
-        await database.register_stage(capture, created_at_utc_ns=harness.clock())
+            return definition
+
+        monkeypatch.setattr(harness, "initial", initial)
         harness.clock.advance(1)
         for index in range(initial_count):
             await harness.enqueue(database, f"initial-{index:03d}", owner)
@@ -85,7 +93,7 @@ async def test_publish_runs_before_old_same_root_initial_backlog_drains(
         async def phase(payload: _Phase, context: StageAttemptContext) -> CompletedWork | WaitWork:
             nonlocal captures, first_initial
             if payload.work_identifier == "downloaded":
-                if context.stage_identifier == capture.identifier:
+                if context.stage_identifier != "publish-downloaded":
                     captures += 1
                     assert context.network_admission is not None
                     assert context.attempt == 1
@@ -94,7 +102,7 @@ async def test_publish_runs_before_old_same_root_initial_backlog_drains(
                             identifier="publish-downloaded",
                             work_item_identifier=context.work_item_identifier,
                             operation_identifier=context.operation_identifier,
-                            kind=capture.kind,
+                            kind=("test", "fairness", "phase"),
                             payload=payload.model_dump(mode="json"),
                             resources=(ResourceRequest(name="cpu"),),
                         ),
@@ -112,11 +120,18 @@ async def test_publish_runs_before_old_same_root_initial_backlog_drains(
                 # This makes a real CPU publication contend with the old backlog.
                 with anyio.fail_after(15):
                     while True:
-                        try:
-                            await database.stage("publish-downloaded")
+                        snapshot = await LogicalExecutionStorage(database._connections).load(
+                            "downloaded"
+                        )
+                        if (
+                            snapshot is not None
+                            and isinstance(snapshot.resume_descriptor, dict)
+                            and isinstance(snapshot.resume_descriptor.get("stage"), dict)
+                            and snapshot.resume_descriptor["stage"].get("identifier")
+                            == "publish-downloaded"
+                        ):
                             break
-                        except KeyError:
-                            await anyio.sleep(0.005)
+                        await anyio.sleep(0.005)
             return await original_phase(payload, context)
 
         # _Harness installs its handler when the real runtime registry is built.
