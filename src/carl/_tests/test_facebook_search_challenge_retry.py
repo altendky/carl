@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
+from carl import facebook_refresh_workers
 from carl._tests.test_facebook_search_workers import (
     _async_provenance,
     _FakeSession,
@@ -643,8 +644,9 @@ async def test_missing_partition_protocol_remains_terminal_without_retry(tmp_pat
 
 @pytest.mark.anyio
 async def test_refresh_parent_watches_immediately_eligible_challenged_search(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(facebook_refresh_workers, "brave_navigation_headers", lambda: ())
     harness = _Harness(tmp_path / "carl.sqlite3", _PartitionSessionFactory(challenges=1))
     async with Database.managed(harness.path, initialize=True) as database:
         _, work_identifier = await harness.create(database)
