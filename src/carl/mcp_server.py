@@ -105,8 +105,8 @@ from carl.core.review_workspace import (
     GetWorkspaceListingRequest,
     ListingReviewInput,
     ListWorkspaceListingsRequest,
+    RecordListingReviewsReceipt,
     RecordListingReviewsRequest,
-    RecordListingReviewsResult,
     RecordWorkspaceBulkReviewRequest,
     RecordWorkspaceBulkReviewResult,
     ReleaseReviewClaimRequest,
@@ -139,6 +139,7 @@ from carl.core.review_workspace import (
     WorkspaceSearchTrackSpecificationRecord,
     WorkspaceWorkStatus,
     WorkspaceWorkWaitResult,
+    listing_review_receipt,
 )
 from carl.core.tool_response_pages import ToolResponseReadResult
 from carl.core.travel_data import (
@@ -224,6 +225,10 @@ class RecordClaimedListingReviewsRequest(StrictModel):
     claim_token: str | None = Field(default=None, min_length=1)
     claim_owner_identifier: str | None = Field(default=None, min_length=1, max_length=200)
     reviews: Sequence[ListingReviewInput] = Field(min_length=1, max_length=100)
+    include_records: bool = Field(
+        default=False,
+        description="Also return full stored records, including scalar field snapshots, as stored_records.",
+    )
 
     @field_validator("request_identifier", "claim_owner_identifier")
     @classmethod
@@ -608,7 +613,9 @@ Continue with get_review_batch_page using batch.next_cursor; workspace_next_curs
 short durable cursor for acquiring another batch. Treat it as opaque. Each summary carries only
 projection_revision.aggregate_sha256. For a claimed batch, record_listing_reviews accepts this
 aggregate-only revision and resolves the component hashes from the stored batch. Use an active
-claim token or its owner identifier. Retrieve descriptions, images, seller details, and full
+claim token or its owner identifier. It returns a compact receipt per review (record identifier,
+disposition, aggregate hash); include_records=true adds full stored records with scalar
+snapshots. Retrieve descriptions, images, seller details, and full
 component hashes from that exact issued batch with get_review_batch_item; its evidence_table
 contains exact evidence once, with evidence_reference keys
 at each evidence location. get_workspace_listing returns current evidence; its compact=true mode
@@ -1123,11 +1130,19 @@ def tool_definitions(
 
     async def record_listing_reviews(
         request: RecordClaimedListingReviewsRequest,
-    ) -> RecordListingReviewsResult:
+    ) -> RecordListingReviewsReceipt:
         """Record through an active claimed batch using its token or owner and full or aggregate-only projection hashes."""
 
-        application_request = RecordListingReviewsRequest.model_validate(request.model_dump())
-        return await expected(lambda: application.record_listing_reviews(application_request))
+        application_request = RecordListingReviewsRequest.model_validate(
+            request.model_dump(exclude={"include_records"})
+        )
+        result = await expected(lambda: application.record_listing_reviews(application_request))
+        return listing_review_receipt(
+            result,
+            workspace_record_identifier=request.workspace_record_identifier,
+            batch_record_identifier=request.batch_record_identifier,
+            include_records=request.include_records,
+        )
 
     async def record_workspace_bulk_review(
         request: RecordWorkspaceBulkReviewRequest,

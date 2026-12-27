@@ -957,8 +957,8 @@ class ReviewApplication:
             code_provenance=code_provenance,
             source_tree_sha256=source_tree_sha256,
             capabilities=(
-                ServerCapability(identity=("carl", "mcp", "instructions"), version=73),
-                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=56),
+                ServerCapability(identity=("carl", "mcp", "instructions"), version=74),
+                ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=57),
                 ServerCapability(
                     identity=("carl", "facebook", "price_partition_search_only"), version=1
                 ),

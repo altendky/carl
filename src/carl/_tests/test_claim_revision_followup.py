@@ -16,6 +16,7 @@ from carl.core.review_errors import ReviewInputError
 from carl.core.review_response_pages import PagedReviewBatchAcquisition
 from carl.core.review_workspace import (
     AcquireReviewBatchRequest,
+    RecordListingReviewsReceipt,
     RecordListingReviewsRequest,
     RecordListingReviewsResult,
 )
@@ -97,12 +98,37 @@ async def test_claimed_compact_revision_resolves_from_stored_batch_and_replays(
             )
             assert unclaimed.is_error
             returned = await client.call_tool(
-                "record_listing_reviews", {"request": request.model_dump(mode="json")}
+                "record_listing_reviews",
+                {"request": {**request.model_dump(mode="json"), "include_records": True}},
             )
             assert not returned.is_error
-            result = RecordListingReviewsResult.model_validate_json(
+            full = RecordListingReviewsReceipt.model_validate_json(
                 encode_json(returned.structured_content)
             )
+            assert full.stored_records is not None
+            result = RecordListingReviewsResult(records=full.stored_records)
+            replayed = await client.call_tool(
+                "record_listing_reviews", {"request": request.model_dump(mode="json")}
+            )
+            assert not replayed.is_error
+            receipt = RecordListingReviewsReceipt.model_validate_json(
+                encode_json(replayed.structured_content)
+            )
+        assert receipt.batch_record_identifier == acquired.batch.record_identifier
+        assert [
+            (record.record_identifier, record.listing_identifier, record.aggregate_sha256)
+            for record in receipt.records
+        ] == [
+            (
+                record.record_identifier,
+                record.listing_identifier,
+                record.projection_revision.aggregate_sha256,
+            )
+            for record in result.records
+        ]
+        assert receipt.stored_records is None
+        assert full.records == receipt.records
+        assert "scalar_fields_snapshot" not in encode_json(replayed.structured_content)
         assert (
             result.records[0].projection_revision == stored.items[0].projection.projection_revision
         )

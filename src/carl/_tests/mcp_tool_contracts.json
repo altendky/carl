@@ -34443,6 +34443,12 @@
               "minItems": 1,
               "title": "Reviews",
               "type": "array"
+            },
+            "include_records": {
+              "default": false,
+              "description": "Also return full stored records, including scalar field snapshots, as stored_records.",
+              "title": "Include Records",
+              "type": "boolean"
             }
           },
           "required": [
@@ -34496,20 +34502,57 @@
       "anyOf": [
         {
           "additionalProperties": false,
+          "description": "Compact acknowledgement; include_records=true adds full stored records.",
           "properties": {
+            "workspace_record_identifier": {
+              "minLength": 1,
+              "title": "Workspace Record Identifier",
+              "type": "string"
+            },
+            "batch_record_identifier": {
+              "anyOf": [
+                {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Batch Record Identifier"
+            },
             "records": {
               "items": {
-                "$ref": "#/$defs/ListingReviewRecord"
+                "$ref": "#/$defs/ListingReviewReceipt"
               },
               "maxItems": 100,
               "title": "Records",
               "type": "array"
+            },
+            "stored_records": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/ListingReviewRecord"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Full stored records, present only with include_records=true.",
+              "title": "Stored Records"
             }
           },
           "required": [
+            "workspace_record_identifier",
             "records"
           ],
-          "title": "RecordListingReviewsResult",
+          "title": "RecordListingReviewsReceipt",
           "type": "object"
         },
         {
@@ -34619,6 +34662,55 @@
       ],
       "$defs": {
         "JsonValue": {},
+        "ListingReviewReceipt": {
+          "additionalProperties": false,
+          "description": "Acknowledges one recorded review without its stored scalar snapshot.",
+          "properties": {
+            "record_identifier": {
+              "minLength": 1,
+              "title": "Record Identifier",
+              "type": "string"
+            },
+            "listing_identifier": {
+              "pattern": "^(?:[0-9]+|ebay:[0-9]{9,15})$",
+              "title": "Listing Identifier",
+              "type": "string"
+            },
+            "inspected": {
+              "title": "Inspected",
+              "type": "boolean"
+            },
+            "disposition": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReviewDisposition"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "aggregate_sha256": {
+              "pattern": "^[0-9a-f]{64}$",
+              "title": "Aggregate Sha256",
+              "type": "string"
+            },
+            "recorded_at_utc": {
+              "title": "Recorded At Utc",
+              "type": "string"
+            }
+          },
+          "required": [
+            "record_identifier",
+            "listing_identifier",
+            "inspected",
+            "disposition",
+            "aggregate_sha256",
+            "recorded_at_utc"
+          ],
+          "title": "ListingReviewReceipt",
+          "type": "object"
+        },
         "ListingReviewRecord": {
           "additionalProperties": false,
           "properties": {
