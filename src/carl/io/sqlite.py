@@ -13407,7 +13407,20 @@ class Database:
                            LIMIT 1
                        ),
                        json_extract(record.value_json, '$.traversal.stopping_reason'),
-                       json_extract(record.value_json, '$.request')
+                       json_extract(record.value_json, '$.request'),
+                       -- Runs written before search_coverage, and serial runs,
+                       -- record only which price partitions were cut off.
+                       CASE
+                           WHEN json_type(record.value_json, '$.search_coverage.complete')
+                                IS NOT NULL
+                           THEN json_extract(record.value_json, '$.search_coverage.complete')
+                           WHEN json_array_length(
+                                    record.value_json,
+                                    '$.traversal.saturated_partition_ordinals'
+                                ) > 0
+                           THEN 0
+                       END,
+                       coalesce(json_type(record.value_json, '$.partial_failure'), 'null')
                 FROM objects AS search_run
                 JOIN records AS record ON record.object_id = search_run.id
                 JOIN operations AS operation
@@ -13454,6 +13467,8 @@ class Database:
             search_scope_sha256=search_scope_sha256(
                 "facebook", decode_json(_text(row[7])) if row[7] is not None else None
             ),
+            coverage_complete=None if row[8] is None else bool(row[8]),
+            partial_failure=row[9] != "null",
         )
 
     async def facebook_projection_membership_candidates(

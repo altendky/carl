@@ -492,10 +492,17 @@ completed analyses are reused under the initial permissive policy and labeled as
 cards supply fallback scalar details and a separately labeled preview_image when item-page evidence
 is absent. Price is the exception to item-page precedence: the newest actual item-page or search-card
 price observation wins. Ordinary refresh reuses usable retained item pages; it does not establish
-that the remote item page is unchanged. A refresh updates price only for listings it actually observes; omission from
+that the remote item page is unchanged. Unless its search was cut short, a Facebook refresh rereads
+the item page of each listing missing from its new search whose retained page does not already read
+unavailable, and of each listing back in the search whose retained page reads unavailable. A page
+reporting the listing unavailable, or redirecting to the Marketplace home, sets status unavailable.
+A failed reread does not fail the refresh; it counts in availability_check_failures and makes the
+refresh partial. A refresh updates price only for listings it actually observes; omission from
 a later search neither refreshes nor clears an older price. Inspect the selected price evidence for
 its source and observation time. A preview is not a complete gallery, and card prices may lack
-currency. Search membership absence is not treated as proof that a listing is gone. Select an exact product-guide
+currency. Search membership absence is not treated as proof that a listing is gone. A
+price-partitioned search whose partitions were read only in part (search_coverage.complete=false)
+has bounded comparison coverage, so absence_comparison_valid is false. Select an exact product-guide
 record before analysis, and preserve record identifiers in conclusions. When creating a guide,
 pass only its identity suffix; Carl adds the carl/product_guide namespace. Retire an unused identity
 with set_product_guide_identity_retired after disabling all of its workspace bindings. Exact retired

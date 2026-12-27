@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import islice
 from time import perf_counter_ns, time_ns
@@ -14,6 +14,11 @@ import anyio
 
 from carl.coordinator_progress import consumer_progress_watch
 from carl.core.components import Component, ComponentId, Registry
+from carl.core.composed_projection import (
+    SearchComparisonCoverage,
+    classify_search_comparison_coverage,
+)
+from carl.core.facebook import FacebookItemResponseKind
 from carl.core.facebook_images import (
     CollectImagePayload,
     GalleryImageReference,
@@ -31,6 +36,7 @@ from carl.core.facebook_refresh import (
     REFRESH_SEARCH_WORK_KIND,
     RefreshSearchPayload,
 )
+from carl.core.facebook_search import SearchStoppingReason
 from carl.core.facebook_search_support import (
     UnsupportedFacebookSearchMode,
     require_supported_facebook_search_acquisition,
@@ -419,6 +425,7 @@ async def _stream_search_items(
         dependencies,
         refreshed_identifier=None,
         checkpoint=checkpoint,
+        present_listings=frozenset(batch),
     )
     return {
         **checkpoint,
@@ -433,6 +440,8 @@ class _ItemCollections:
     listings: dict[str, str]
     reused_results: list[SuccessfulItemPageResult]
     gallery_refresh_listings: set[str]
+    absence_check_listings: set[str] = field(default_factory=set)
+    reappearance_check_listings: set[str] = field(default_factory=set)
 
 
 async def _request_item_collections(
@@ -443,6 +452,8 @@ async def _request_item_collections(
     *,
     refreshed_identifier: str | None,
     checkpoint: dict[str, JsonValue],
+    absent_listings: frozenset[str] = frozenset(),
+    present_listings: frozenset[str] = frozenset(),
 ) -> _ItemCollections:
     """Use the same durable requester for streamed and finalized search listings."""
     database = dependencies.database
@@ -450,6 +461,8 @@ async def _request_item_collections(
     collection_listings: dict[str, str] = {}
     reused_results: list[SuccessfulItemPageResult] = []
     gallery_refresh_listings = set(checkpoint.get("gallery_refresh_listing_identifiers", []))
+    absence_check_listings: set[str] = set()
+    reappearance_check_listings: set[str] = set()
     has_image_budget = payload.maximum_images is None or payload.maximum_images > int(
         checkpoint.get("prior_image_collection_count", 0)
     )
@@ -493,20 +506,49 @@ async def _request_item_collections(
                 requester_kind=("carl", "facebook", "search_refresh", "item"),
                 requester_identifier=requester_identifier,
             )
-            if any(
-                isinstance(edge.get("context"), dict)
-                and edge["context"].get("reason") == "expired_gallery"
+            reasons = {
+                edge["context"].get("reason")
                 for edge in edges
-            ):
+                if isinstance(edge.get("context"), dict)
+            }
+            if "expired_gallery" in reasons:
                 gallery_refresh_listings.add(listing_identifier)
+            if "absent_from_refresh" in reasons:
+                absence_check_listings.add(listing_identifier)
+            if "reappeared_in_search" in reasons:
+                reappearance_check_listings.add(listing_identifier)
             continue
         refresh_gallery = False
+        check_absence = False
+        check_reappearance = False
         if decision.latest_successful_result is not None:
-            refresh_gallery = listing_identifier in expired_galleries
-            if not refresh_gallery:
+            unavailable = (
+                decision.latest_successful_result.response_classification
+                is FacebookItemResponseKind.LISTING_UNAVAILABLE
+            )
+            # A retained page cannot show that a listing missing from the new
+            # search is gone; read it again unless it already reads unavailable.
+            check_absence = listing_identifier in absent_listings and not unavailable
+            # Nor can a retained unavailable page outweigh the listing showing
+            # up in search again, as a relisted or mistaken listing does.
+            # Possible refinement: skip this reread when the new search card
+            # itself reports the listing sold (is_sold), since that card is
+            # already fresh evidence of the status.
+            check_reappearance = listing_identifier in present_listings and unavailable
+            refresh_gallery = (
+                not check_absence
+                and not check_reappearance
+                and listing_identifier in expired_galleries
+            )
+            if not refresh_gallery and not check_absence and not check_reappearance:
                 reused_results.append(decision.latest_successful_result)
                 continue
-            gallery_refresh_listings.add(listing_identifier)
+            if refresh_gallery:
+                gallery_refresh_listings.add(listing_identifier)
+            elif check_absence:
+                absence_check_listings.add(listing_identifier)
+            else:
+                reappearance_check_listings.add(listing_identifier)
         if headers is None:
             await _activate_page_policy(
                 dependencies, payload.item_routing, context.operation_identifier
@@ -533,7 +575,15 @@ async def _request_item_collections(
                     if refreshed_identifier is not None
                     else {"search_work_identifier": payload.search_work_identifier}
                 ),
-                "reason": "expired_gallery" if refresh_gallery else "missing_item_page",
+                "reason": (
+                    "expired_gallery"
+                    if refresh_gallery
+                    else "absent_from_refresh"
+                    if check_absence
+                    else "reappeared_in_search"
+                    if check_reappearance
+                    else "missing_item_page"
+                ),
             },
         )
         if existing is None:
@@ -549,7 +599,7 @@ async def _request_item_collections(
                 ),
                 not_before_utc_ns=0,
             )
-            if refresh_gallery:
+            if refresh_gallery or check_absence or check_reappearance:
                 # One stable requester per listing bounds gallery renewal even
                 # when the replacement page still has an expired signature.
                 enqueued = await database.enqueue_work(
@@ -586,7 +636,12 @@ async def _request_item_collections(
         collection_identifiers.append(requested_identifier)
         collection_listings[requested_identifier] = listing_identifier
     return _ItemCollections(
-        collection_identifiers, collection_listings, reused_results, gallery_refresh_listings
+        collection_identifiers,
+        collection_listings,
+        reused_results,
+        gallery_refresh_listings,
+        absence_check_listings,
+        reappearance_check_listings,
     )
 
 
@@ -611,6 +666,22 @@ async def _item_phase(
     )
     partial_search = isinstance(refreshed, dict) and refreshed.get("partial_failure") is not None
     comparison_base_ids = () if scope_changed else base_ids
+    absent_ids = tuple(
+        identifier
+        for identifier in comparison_base_ids
+        if not partial_search and identifier not in set(refreshed_ids)
+    )
+    # A search cut short (rate limited, lost cursor) never reached many base
+    # listings, so their absence is no reason to read them again.  Saturated
+    # price partitions only bound coverage; their absences are still checked.
+    traversal = refreshed.get("traversal") if isinstance(refreshed, dict) else None
+    stopping_reason = traversal.get("stopping_reason") if isinstance(traversal, dict) else None
+    reread_absent = classify_search_comparison_coverage(
+        SearchStoppingReason(stopping_reason)
+        if stopping_reason in {reason.value for reason in SearchStoppingReason}
+        else None,
+        partial_failure=partial_search,
+    ) in {SearchComparisonCoverage.COMPLETE, SearchComparisonCoverage.BOUNDED}
     listing_ids = tuple(dict.fromkeys((*refreshed_ids, *comparison_base_ids)))[
         : payload.maximum_items
     ]
@@ -636,11 +707,16 @@ async def _item_phase(
         dependencies,
         refreshed_identifier=refreshed_identifier,
         checkpoint=checkpoint,
+        absent_listings=frozenset(absent_ids) if reread_absent else frozenset(),
+        present_listings=frozenset(refreshed_ids),
     )
     collection_identifiers = requested.identifiers
     collection_listings = requested.listings
     reused_results = requested.reused_results
     gallery_refresh_listings = requested.gallery_refresh_listings
+    availability_check_listings = (
+        requested.absence_check_listings | requested.reappearance_check_listings
+    )
     collections = await _works(database, tuple(collection_identifiers))
     if _unfinished(collections):
         return RetryWork(
@@ -715,6 +791,21 @@ async def _item_phase(
         for identifier, listing_id in collection_listings.items()
         if listing_id in gallery_refresh_listings
     }
+    # Like gallery renewals, availability rereads (listings missing from the
+    # refresh, or back in it over an unavailable page) are optional evidence:
+    # their failures do not fail the refresh.
+    availability_collection_ids = {
+        identifier
+        for identifier, listing_id in collection_listings.items()
+        if listing_id in availability_check_listings
+    }
+    availability_extraction_ids = {
+        collection["result"]["extraction_work_identifier"]
+        for collection in collections
+        if collection.get("identifier") in availability_collection_ids
+        and isinstance(collection.get("result"), dict)
+        and isinstance(collection["result"].get("extraction_work_identifier"), str)
+    }
     gallery_extraction_ids = {
         collection["result"]["extraction_work_identifier"]
         for collection in collections
@@ -725,12 +816,17 @@ async def _item_phase(
     failed = sum(
         work.get("state") != WorkState.COMPLETED.value
         for work in collections
-        if work.get("identifier") not in gallery_collection_ids
+        if work.get("identifier") not in gallery_collection_ids | availability_collection_ids
     )
     failed += sum(
         work.get("state") != WorkState.COMPLETED.value
         for work in extractions
-        if work.get("identifier") not in gallery_extraction_ids
+        if work.get("identifier") not in gallery_extraction_ids | availability_extraction_ids
+    )
+    availability_check_failed = sum(
+        work.get("state") != WorkState.COMPLETED.value
+        for work in (*collections, *extractions)
+        if work.get("identifier") in availability_collection_ids | availability_extraction_ids
     )
     gallery_failed = sum(
         work.get("state") != WorkState.COMPLETED.value
@@ -779,11 +875,10 @@ async def _item_phase(
             "new_listing_identifiers": [
                 identifier for identifier in refreshed_ids if identifier not in set(base_ids)
             ],
-            "absent_from_refresh_listing_identifiers": list(
-                identifier
-                for identifier in comparison_base_ids
-                if not partial_search and identifier not in set(refreshed_ids)
-            ),
+            "absent_from_refresh_listing_identifiers": list(absent_ids),
+            "absence_check_listing_identifiers": sorted(requested.absence_check_listings),
+            "reappearance_check_listing_identifiers": sorted(requested.reappearance_check_listings),
+            "availability_check_failures": availability_check_failed,
             "search_scope_comparison_valid": not scope_changed and not partial_search,
             "search_scope_changed": scope_changed,
             "comparison_warnings": [
@@ -1591,6 +1686,7 @@ async def _image_phase(
             + resumed_failed
             + expired_count
             + int(checkpoint.get("gallery_refresh_failures", 0))
+            + int(checkpoint.get("availability_check_failures", 0))
             == 0
             else "completed_with_failures"
         ),

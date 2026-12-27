@@ -92,6 +92,21 @@ def test_item_response_classification_requires_requested_structured_listing() ->
             FacebookItemResponseKind.LOGIN_PAGE,
         ),
         (
+            '<html><form id="login_form"></form></html>',
+            "https://www.facebook.com/login/?next=%2Fmarketplace%2Fitem%2F123%2F",
+            FacebookItemResponseKind.LOGIN_PAGE,
+        ),
+        (
+            '<html><form id="login_form"></form></html>',
+            "https://www.facebook.com/login/?next=%2Fmarketplace%2F",
+            FacebookItemResponseKind.LISTING_UNAVAILABLE,
+        ),
+        (
+            "<html></html>",
+            "https://www.facebook.com/marketplace/114008808609246/?unavailable_product=1",
+            FacebookItemResponseKind.LISTING_UNAVAILABLE,
+        ),
+        (
             '<script type="application/json">'
             '{"id":"999","marketplace_listing_title":"Other","listing_price":{}}'
             "</script>",
