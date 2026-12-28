@@ -4,7 +4,7 @@
 # pyright: reportPrivateUsage=false
 
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast, override
 from uuid import uuid4
@@ -14,27 +14,24 @@ import pytest
 
 from carl import work_runtime
 from carl._tests.test_pipeline import _application, _request
-from carl._tests.test_pipeline_search_occurrences import _attempt, _checkpoint
 from carl._tests.test_production_fairness import _context, _Harness
 from carl._tests.test_stage_execution import _COMPONENT
 from carl._tests.test_worker import _provenance
-from carl.coordinator_stages import (
-    COORDINATOR_CPU_STAGE_KIND,
-    CoordinatorWorkReference,
-    build_coordinator_stage_registry,
-)
+from carl.coordinator_stages import build_coordinator_stage_registry
+from carl.core.executions import LogicalExecution, LogicalExecutionSnapshot
 from carl.core.models import JsonValue, NamedOutput, RecordDraft, StrictModel
 from carl.core.pipeline import SEARCH_PIPELINE_WORK_KIND
 from carl.core.resources import ResourceRequest
-from carl.core.stages import StageAttemptContext, StageDefinition, WaitWork
+from carl.core.stages import StageAttemptContext, WaitWork
 from carl.core.work import SchedulingScope, SchedulingScopeKind, WorkDefinition, WorkRequester
 from carl.core.work_progress import WorkProgressWatch
 from carl.core.worker import AttemptContext, CompletedWork, RetryWork, WorkOutcome
+from carl.io.local_resources import current_local_execution
+from carl.io.logical_execution_storage import LogicalExecutionStorage
+from carl.io.logical_runtime import LogicalRuntime
 from carl.io.sqlite import Database
-from carl.io.stage_dispatcher import StageDispatcher
 from carl.io.stage_publication import ChildOperationDraft, StageHandlerResult, StagePublication
 from carl.io.stage_workers import StageHandler, StageHandlerRegistry
-from carl.io.stages import stage_manager
 from carl.io.worker import TypedWorkHandler, WorkHandlerRegistry
 
 pytestmark = pytest.mark.anyio
@@ -58,6 +55,8 @@ class _AsPublication(StageHandler):
 
     @override
     async def execute(self, payload: JsonValue, context: StageAttemptContext) -> StageHandlerResult:
+        allocation = current_local_execution()
+        assert allocation is not None and allocation.requests == (ResourceRequest(name="cpu"),)
         result = await self.original.execute(payload, context)
         if not isinstance(result, WaitWork):
             return result
@@ -93,6 +92,7 @@ class _ProgressRuntime:
     child: _Harness = field(default_factory=_Harness)
     calls: dict[str, list[AttemptContext]] = field(default_factory=dict)
     after_read: Callable[[str], Awaitable[None]] | None = None
+    runtime: LogicalRuntime | None = None
 
     async def parent(self, payload: _Parent, context: AttemptContext) -> WorkOutcome:
         self.calls.setdefault(context.work_item_identifier, []).append(context)
@@ -132,6 +132,51 @@ class _ProgressRuntime:
     def install(self, monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
         self.child.install(monkeypatch, directory)
         monkeypatch.setattr(work_runtime, "build_coordinator_stage_registry", self.registry)
+        original = LogicalRuntime._reconcile
+
+        async def reconcile(runtime: LogicalRuntime) -> None:
+            self.runtime = runtime
+            await original(runtime)
+
+        monkeypatch.setattr(LogicalRuntime, "_reconcile", reconcile)
+
+    async def begin_source(self, identifier: str) -> LogicalExecution:
+        assert self.runtime is not None
+        snapshot = await self.runtime.storage.load(identifier)
+        if (
+            snapshot is not None
+            and snapshot.state == "active"
+            and (
+                snapshot.execution.owner_identifier,
+                snapshot.execution.owner_epoch,
+            )
+            == (self.runtime.owner_identifier, self.runtime.owner_epoch)
+        ):
+            return snapshot.execution
+        return await self.runtime.storage.begin_attempt(
+            work_item_identifier=identifier,
+            operation_identifier=f"operation-{identifier}"
+            if snapshot is None
+            else snapshot.execution.operation_identifier,
+            token=str(uuid4()),
+            owner_identifier=self.runtime.owner_identifier,
+            owner_epoch=self.runtime.owner_epoch,
+            command_identifier=str(uuid4()),
+            component=_COMPONENT,
+            provenance=_provenance(),
+            now_utc_ns=self.child.clock(),
+        )
+
+    async def finish_source(self, identifier: str) -> None:
+        execution = await self.begin_source(identifier)
+        assert self.runtime is not None
+        _ = await self.runtime.storage.settle(
+            execution,
+            command_identifier=str(uuid4()),
+            outcome="completed",
+            result={"state": "completed"},
+            now_utc_ns=self.child.clock(),
+        )
 
     def registry(self, database: Database, legacy: WorkHandlerRegistry) -> StageHandlerRegistry:
         replacement = WorkHandlerRegistry(
@@ -178,19 +223,17 @@ class _ProgressRuntime:
         return definition
 
 
-async def _sleeping(database: Database, identifier: str) -> StageDefinition:
+async def _sleeping(database: Database, identifier: str) -> LogicalExecutionSnapshot:
+    store = LogicalExecutionStorage(database._connections)
     with anyio.fail_after(15):
         while True:
-            async with database._connections.reader() as connection:
-                row = await (
-                    await connection.execute(
-                        "SELECT definition_json FROM work_stages WHERE work_item_id=? "
-                        + "AND state='pending' AND wait_kind='dependency'",
-                        (identifier,),
-                    )
-                ).fetchone()
-            if row is not None:
-                return StageDefinition.model_validate_json(str(row[0]))
+            snapshot = await store.load(identifier)
+            if (
+                snapshot is not None
+                and isinstance(snapshot.resume_descriptor, dict)
+                and snapshot.resume_descriptor.get("wait_kind") == "dependency"
+            ):
+                return snapshot
             await anyio.sleep(0.01)
 
 
@@ -203,27 +246,19 @@ async def _terminal(database: Database, identifier: str) -> dict[str, JsonValue]
             await anyio.sleep(0.01)
 
 
-async def _finish_child(database: Database, identifier: str) -> None:
-    async with stage_manager(database).admit(
-        f"stage-{identifier}", component=_COMPONENT, provenance=_provenance(), invocation={}
-    ) as admission:
-        assert admission.execution is not None
-        await admission.execution.apply(CompletedWork(result={"state": "completed"}))
-
-
 def _passes(monkeypatch: pytest.MonkeyPatch, count: int = 4) -> anyio.Event:
     reached = anyio.Event()
     observed = 0
-    original = StageDispatcher._recover
+    original = LogicalRuntime._reconcile
 
-    async def recover(dispatcher: StageDispatcher) -> None:
+    async def recover(dispatcher: LogicalRuntime) -> None:
         nonlocal observed
         await original(dispatcher)
         observed += 1
         if observed >= count:
             reached.set()
 
-    monkeypatch.setattr(StageDispatcher, "_recover", recover)
+    monkeypatch.setattr(LogicalRuntime, "_reconcile", recover)
     return reached
 
 
@@ -233,9 +268,7 @@ async def test_child_finishing_between_read_and_watch_registration_is_not_lost(
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         harness = _ProgressRuntime(database)
         harness.install(monkeypatch, tmp_path)
-        _ = await harness.child.enqueue(
-            database, "child", _context("child", "child"), register=True
-        )
+        _ = await harness.child.enqueue(database, "child", _context("child", "child"))
         _ = await harness.enqueue_parent("parent", "child")
         read, release = anyio.Event(), anyio.Event()
 
@@ -245,11 +278,11 @@ async def test_child_finishing_between_read_and_watch_registration_is_not_lost(
 
         harness.after_read = after_read
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=("parent",), worker_count=1
+            database, tmp_path, eligible_identifiers=("parent",)
         ):
             with anyio.fail_after(15):
                 await read.wait()
-                await _finish_child(database, "child")
+                await harness.finish_source("child")
                 release.set()
             assert (await _terminal(database, "parent"))["state"] == "completed"
             calls = harness.calls["parent"]
@@ -270,24 +303,35 @@ async def test_unchanged_dependency_does_not_reexecute_or_hold_resources(
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         harness = _ProgressRuntime(database)
         harness.install(monkeypatch, tmp_path)
-        _ = await harness.child.enqueue(
-            database, "child", _context("child", "child"), register=True
-        )
+        _ = await harness.child.enqueue(database, "child", _context("child", "child"))
         _ = await harness.enqueue_parent("parent", "child")
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=("parent",), worker_count=1
+            database, tmp_path, eligible_identifiers=("parent",)
         ):
-            stage = await _sleeping(database, "parent")
-            before = await database.fair_admissions(stage_manager(database).resources.scope)
+            snapshot = await _sleeping(database, "parent")
+            assert harness.runtime is not None
+            async with database._connections.reader() as connection:
+                before = await (
+                    await connection.execute("SELECT count(*) FROM logical_execution_commands")
+                ).fetchone()
             calls = len(harness.calls["parent"])
             passes = _passes(monkeypatch)
             harness.child.clock.advance(60)
             with anyio.fail_after(10):
                 await passes.wait()
             assert len(harness.calls["parent"]) == calls == 1
-            assert await database.stage(stage.identifier) == stage
-            assert await database.fair_admissions(stage_manager(database).resources.scope) == before
-            assert await database.resource_occupancy(stage_manager(database).resources.scope) == {}
+            assert await harness.runtime.storage.load("parent") == snapshot
+            async with database._connections.reader() as connection:
+                assert (
+                    await (
+                        await connection.execute("SELECT count(*) FROM logical_execution_commands")
+                    ).fetchone()
+                    == before
+                )
+                assert await (
+                    await connection.execute("SELECT count(*) FROM resource_permits")
+                ).fetchone() == (0,)
+            assert harness.runtime.scheduler.occupied == {}
             assert (await database.work("parent"))["attempt"] == 1
 
 
@@ -297,24 +341,23 @@ async def test_shared_child_wakes_both_canonical_consumer_roots(
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         harness = _ProgressRuntime(database)
         harness.install(monkeypatch, tmp_path)
-        _ = await harness.child.enqueue(
-            database, "shared", _context("workspace-A", "A"), register=True
-        )
+        _ = await harness.child.enqueue(database, "shared", _context("workspace-A", "A"))
         _ = await harness.enqueue_parent("parent-A", "shared", root="A")
         _ = await harness.enqueue_parent("parent-B", "shared", root="B")
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=("parent-A", "parent-B"), worker_count=2
+            database, tmp_path, eligible_identifiers=("parent-A", "parent-B")
         ):
             _ = await _sleeping(database, "parent-A")
             _ = await _sleeping(database, "parent-B")
-            await _finish_child(database, "shared")
+            await harness.finish_source("shared")
             for identifier in ("parent-A", "parent-B"):
                 assert (await _terminal(database, identifier))["state"] == "completed"
                 assert len(harness.calls[identifier]) == 2
                 assert {context.attempt for context in harness.calls[identifier]} == {1}
-            turns = await database.fair_admissions(stage_manager(database).resources.scope)
-            shared = [turn for turn in turns if turn.work_item_identifier == "shared"]
-            assert len(shared) == 1 and shared[0].scheduling.root_request_identifier == "A"
+            assert (await database.work_scheduling("shared")).root_request_identifier == "A"
+            assert harness.runtime is not None
+            shared = await harness.runtime.storage.load("shared")
+            assert shared is not None and shared.execution.attempt == 1
 
 
 async def test_coalesced_duplicate_checkpoints_wake_once_while_source_stays_leased(
@@ -323,63 +366,52 @@ async def test_coalesced_duplicate_checkpoints_wake_once_while_source_stays_leas
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         harness = _ProgressRuntime(database)
         harness.install(monkeypatch, tmp_path)
-        _ = await harness.child.enqueue(
-            database, "source", _context("source", "source"), register=True
-        )
+        _ = await harness.child.enqueue(database, "source", _context("source", "source"))
         _ = await harness.enqueue_parent("parent", "source", required_revision=2)
-        async with stage_manager(database).admit(
-            "stage-source", component=_COMPONENT, provenance=_provenance(), invocation={}
-        ) as source:
-            assert source.execution is not None
-            execution = source.execution
-            async with work_runtime.managed_worker_pool(
-                database, tmp_path, eligible_identifiers=("parent",), worker_count=1
-            ):
-                _ = await _sleeping(database, "parent")
-                assert await database.resource_occupancy(
-                    stage_manager(database).resources.scope
-                ) == {"cpu": 1}
-                blocked, release = anyio.Event(), anyio.Event()
-                original = StageDispatcher._progress
+        async with work_runtime.managed_worker_pool(
+            database, tmp_path, eligible_identifiers=("parent",)
+        ):
+            _ = await _sleeping(database, "parent")
+            execution = await harness.begin_source("source")
+            assert harness.runtime is not None
+            store = harness.runtime.storage
+            assert harness.runtime.scheduler.occupied == {}
+            blocked, release = anyio.Event(), anyio.Event()
+            original = LogicalRuntime._admit
 
-                async def paused_progress(dispatcher: StageDispatcher) -> bool:
-                    blocked.set()
-                    await release.wait()
-                    return await original(dispatcher)
+            async def paused_progress(runtime: LogicalRuntime) -> None:
+                blocked.set()
+                await release.wait()
+                await original(runtime)
 
-                monkeypatch.setattr(StageDispatcher, "_progress", paused_progress)
-                with anyio.fail_after(10):
-                    await blocked.wait()
+            monkeypatch.setattr(LogicalRuntime, "_admit", paused_progress)
+            with anyio.fail_after(10):
+                await blocked.wait()
 
-                async def checkpoint(revision: int) -> None:
-                    await database.publish_leased_operation_checkpoint(
-                        work_item_identifier="source",
-                        lease_token=execution.lease.token,
-                        worker_identifier=execution.lease.work_lease.worker_identifier,
-                        utc_now_ns=harness.child.clock,
-                        operation_id=execution.lease.definition.operation_identifier,
-                        records=(),
-                        artifacts=(),
-                        outputs=(),
-                        checkpoint_result={"revision": revision},
-                    )
+            async def checkpoint(revision: int) -> None:
+                nonlocal execution
+                execution = await store.checkpoint(
+                    execution,
+                    command_identifier=str(uuid4()),
+                    result={"revision": revision},
+                    resume_descriptor=None,
+                    now_utc_ns=harness.child.clock(),
+                )
 
-                await checkpoint(1)
-                await checkpoint(2)
-                revision = await database.work_progress_watermark()
-                await checkpoint(2)
-                assert await database.work_progress_watermark() == revision
-                release.set()
-                assert (await _terminal(database, "parent"))["state"] == "completed"
-                assert len(harness.calls["parent"]) == 2
-                assert (await database.work("source"))["state"] == "leased"
-                assert (await database.operation(execution.lease.definition.operation_identifier))[
-                    "state"
-                ] == "started"
-            await execution.apply(CompletedWork(result={"state": "completed"}))
+            await checkpoint(1)
+            await checkpoint(2)
+            revision = await database.work_progress_watermark()
+            await checkpoint(2)
+            assert await database.work_progress_watermark() == revision
+            release.set()
+            assert (await _terminal(database, "parent"))["state"] == "completed"
+            assert len(harness.calls["parent"]) == 2
+            assert (await database.work("source"))["state"] == "leased"
+            assert (await database.operation(execution.operation_identifier))["state"] == "started"
+            await harness.finish_source("source")
 
 
-async def test_large_publication_watch_build_releases_cpu_before_background_normalization(
+async def test_large_publication_watch_releases_cpu_before_atomic_watch_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with Database.managed(
@@ -397,7 +429,7 @@ async def test_large_publication_watch_build_releases_cpu_before_background_norm
                         _context("sources", "sources"),
                         kind=("test", "unsupported_source"),
                     )
-        parent = await harness.enqueue_parent("parent", *sources)
+        _ = await harness.enqueue_parent("parent", *sources)
         original_registry = harness.registry
 
         def publication_registry(
@@ -405,7 +437,18 @@ async def test_large_publication_watch_build_releases_cpu_before_background_norm
         ) -> StageHandlerRegistry:
             registry = original_registry(database, legacy)
             return StageHandlerRegistry(
-                registry.adapters,
+                tuple(
+                    replace(
+                        adapter,
+                        initial_stage=lambda work, identifier, operation, original=adapter.initial_stage: (
+                            original(work, identifier, operation).model_copy(
+                                update={"resources": (ResourceRequest(name="cpu"),)}
+                            )
+                        ),
+                        initial_resources=(ResourceRequest(name="cpu"),),
+                    )
+                    for adapter in registry.adapters
+                ),
                 tuple(
                     _AsPublication(handler.kind, handler.schema_version, handler)
                     for handler in registry.handlers
@@ -413,61 +456,45 @@ async def test_large_publication_watch_build_releases_cpu_before_background_norm
             )
 
         monkeypatch.setattr(work_runtime, "build_coordinator_stage_registry", publication_registry)
-        await database.register_stage(
-            StageDefinition(
-                identifier="large-cpu-stage",
-                work_item_identifier=parent.identifier,
-                operation_identifier="large-parent-operation",
-                kind=COORDINATOR_CPU_STAGE_KIND,
-                payload=CoordinatorWorkReference(
-                    work_item_identifier=parent.identifier,
-                    work_kind=parent.kind,
-                    payload_schema_version=parent.payload_schema_version,
-                ).model_dump(mode="json"),
-                resources=(ResourceRequest(name="cpu"),),
-            ),
-            created_at_utc_ns=harness.child.clock(),
-        )
         building, release = anyio.Event(), anyio.Event()
-        original_progress = StageDispatcher._progress
+        original_checkpoint = LogicalExecutionStorage.checkpoint
 
-        async def pause_build(dispatcher: StageDispatcher) -> bool:
-            async with database._connections.reader() as connection:
-                row = await (
-                    await connection.execute(
-                        "SELECT 1 FROM progress_wait_builds WHERE work_id='parent' AND state='building'"
-                    )
-                ).fetchone()
-            if row is not None:
+        async def pause_publication(
+            store: LogicalExecutionStorage, execution: LogicalExecution, **kwargs: object
+        ) -> LogicalExecution:
+            published = await cast(
+                "Callable[..., Awaitable[LogicalExecution]]", original_checkpoint
+            )(store, execution, **kwargs)
+            if execution.work_item_identifier == "parent":
                 building.set()
                 await release.wait()
-            return await original_progress(dispatcher)
+            return published
 
-        monkeypatch.setattr(StageDispatcher, "_progress", pause_build)
+        monkeypatch.setattr(LogicalExecutionStorage, "checkpoint", pause_publication)
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=("parent",), worker_count=1
+            database, tmp_path, eligible_identifiers=("parent",)
         ):
-            with anyio.fail_after(20):
-                await building.wait()
-                while await database.resource_occupancy(stage_manager(database).resources.scope):
-                    await anyio.sleep(0.01)
+            try:
+                with anyio.fail_after(20):
+                    await building.wait()
+                assert harness.runtime is not None
+                assert harness.runtime.scheduler.occupied == {}
+                assert len(harness.calls["parent"]) == 1
+                assert (await database.get_record("large-watch-witness"))[2] == {"captured": True}
+                assert (await database.operation("large-watch-publication"))["state"] == "completed"
+                snapshot = await _sleeping(database, "parent")
+                assert isinstance(snapshot.resume_descriptor, dict)
+                wait = snapshot.resume_descriptor["progress_wait"]
+                assert isinstance(wait, dict)
+                watch = wait["watch"]
+                assert isinstance(watch, dict) and watch["work_identifiers"] == list(sources)
+            finally:
+                release.set()
+            passes = _passes(monkeypatch)
+            with anyio.fail_after(10):
+                await passes.wait()
             assert len(harness.calls["parent"]) == 1
-            assert (await database.get_record("large-watch-witness"))[2] == {"captured": True}
-            assert (await database.operation("large-watch-publication"))["state"] == "completed"
-            release.set()
-            with anyio.fail_after(15):
-                while True:
-                    async with database._connections.reader() as connection:
-                        row = await (
-                            await connection.execute(
-                                "SELECT state FROM progress_wait_builds WHERE work_id='parent' AND stage_id IS NOT NULL"
-                            )
-                        ).fetchone()
-                    if row == ("armed",):
-                        break
-                    await anyio.sleep(0.01)
-            assert len(harness.calls["parent"]) == 1
-            assert await database.resource_occupancy(stage_manager(database).resources.scope) == {}
+            assert harness.runtime.scheduler.occupied == {}
 
 
 async def test_cancelled_consumer_stays_dead_and_restart_recovers_missed_progress(
@@ -477,13 +504,11 @@ async def test_cancelled_consumer_stays_dead_and_restart_recovers_missed_progres
     async with Database.managed(path, initialize=True) as database:
         harness = _ProgressRuntime(database)
         harness.install(monkeypatch, tmp_path)
-        _ = await harness.child.enqueue(
-            database, "shared", _context("child", "child"), register=True
-        )
+        _ = await harness.child.enqueue(database, "shared", _context("child", "child"))
         _ = await harness.enqueue_parent("cancelled", "shared")
         _ = await harness.enqueue_parent("survivor", "shared")
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=("cancelled", "survivor"), worker_count=2
+            database, tmp_path, eligible_identifiers=("cancelled", "survivor")
         ):
             _ = await _sleeping(database, "cancelled")
             _ = await _sleeping(database, "survivor")
@@ -494,13 +519,13 @@ async def test_cancelled_consumer_stays_dead_and_restart_recovers_missed_progres
             requested_at_utc_ns=harness.child.clock(),
             include_descendants=False,
         )
-        await _finish_child(database, "shared")
+        await harness.finish_source("shared")
         original_operation = harness.calls["survivor"][0].operation_identifier
         original_cancelled_calls = len(harness.calls["cancelled"])
     async with Database.managed(path) as database:
         harness.database = database
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=("cancelled", "survivor"), worker_count=2
+            database, tmp_path, eligible_identifiers=("cancelled", "survivor")
         ):
             assert (await _terminal(database, "survivor"))["state"] == "completed"
             assert (await database.work("cancelled"))["state"] == "cancelled"
@@ -540,23 +565,109 @@ async def _selected(database: Database, identifier: str, count: int) -> dict[str
             await anyio.sleep(0.01)
 
 
+def _capture_runtime(monkeypatch: pytest.MonkeyPatch) -> list[LogicalRuntime]:
+    active: list[LogicalRuntime] = []
+    original = LogicalRuntime._reconcile
+
+    async def reconcile(runtime: LogicalRuntime) -> None:
+        if not active or active[-1] is not runtime:
+            active.append(runtime)
+        await original(runtime)
+
+    monkeypatch.setattr(LogicalRuntime, "_reconcile", reconcile)
+    return active
+
+
+async def _begin_search_source(
+    database: Database, *, runtime: LogicalRuntime | None = None
+) -> tuple[LogicalExecutionStorage, LogicalExecution]:
+    identifier = "source"
+    kind = ("carl", "facebook", "work", "collect_search")
+    await database.enqueue_work(
+        WorkDefinition(
+            identifier=identifier,
+            kind=kind,
+            payload_schema_version=1,
+            payload={},
+            deduplication_identity=(identifier,),
+            not_before_utc_ns=0,
+            scopes=(
+                SchedulingScope(kind=SchedulingScopeKind.OVERALL, identity=()),
+                SchedulingScope(kind=SchedulingScopeKind.WORK_KIND, identity=kind),
+            ),
+        ),
+        WorkRequester(
+            request_identifier=str(uuid4()), kind=("test",), identifier=identifier, context={}
+        ),
+        event_identifier=str(uuid4()),
+        enqueued_at_utc_ns=0,
+    )
+    store = LogicalExecutionStorage(database._connections) if runtime is None else runtime.storage
+    if runtime is None:
+        await store.activate_owner("source-fixture", 1)
+    execution = await store.begin_attempt(
+        work_item_identifier=identifier,
+        operation_identifier="operation-source",
+        token=str(uuid4()),
+        owner_identifier="source-fixture" if runtime is None else runtime.owner_identifier,
+        owner_epoch=1 if runtime is None else runtime.owner_epoch,
+        command_identifier=str(uuid4()),
+        component=_COMPONENT,
+        provenance=_provenance(),
+        now_utc_ns=0,
+    )
+    return store, execution
+
+
+async def _source_checkpoint(
+    store: LogicalExecutionStorage, execution: LogicalExecution, records: tuple[RecordDraft, ...]
+) -> LogicalExecution:
+    return await store.checkpoint(
+        execution,
+        command_identifier=str(uuid4()),
+        result={"state": "collecting"},
+        resume_descriptor=None,
+        records=records,
+        outputs=tuple(
+            NamedOutput(name=("record", record.identifier), object_identifier=record.identifier)
+            for record in records
+        ),
+        now_utc_ns=0,
+    )
+
+
 async def test_partial_page_checkpoint_wakes_actual_pipeline_before_search_terminal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         fixture = _Harness()
         fixture.install(monkeypatch, tmp_path)
-        source = await _attempt(database, "source", "facebook")
+        active = _capture_runtime(monkeypatch)
+        # The source request exists before the consumer subscribes. Its paused
+        # logical attempt is created under the running owner's actual epoch.
+        source_store, source = await _begin_search_source(database)
         application = _application(database, tmp_path)
         requested = await application.request_search_pipeline(
             _request("source", stop_after="details")
         )
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(requested.work_identifier,), worker_count=1
+            database, tmp_path, eligible_identifiers=(requested.work_identifier,)
         ):
             _ = await _sleeping(database, requested.work_identifier)
-            assert await database.resource_occupancy(stage_manager(database).resources.scope) == {}
-            await _checkpoint(database, source, _occurrences(1))
+            runtime = active[-1]
+            source = await runtime.storage.begin_attempt(
+                work_item_identifier="source",
+                operation_identifier=source.operation_identifier,
+                token=str(uuid4()),
+                owner_identifier=runtime.owner_identifier,
+                owner_epoch=runtime.owner_epoch,
+                command_identifier=str(uuid4()),
+                component=_COMPONENT,
+                provenance=_provenance(),
+                now_utc_ns=fixture.clock(),
+            )
+            assert runtime.scheduler.occupied == {}
+            _ = await _source_checkpoint(source_store, source, _occurrences(1))
             _ = await _selected(database, requested.work_identifier, 1)
             assert (await database.work("source"))["state"] == "leased"
             assert (await database.operation(source.operation_identifier))["state"] == "started"
@@ -569,8 +680,9 @@ async def test_retained_more_than_fifty_cards_continue_without_a_future_source_e
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         fixture = _Harness()
         fixture.install(monkeypatch, tmp_path)
-        source = await _attempt(database, "source", "facebook")
-        await _checkpoint(database, source, _occurrences(61))
+        active = _capture_runtime(monkeypatch)
+        source_store, source = await _begin_search_source(database)
+        _ = await _source_checkpoint(source_store, source, _occurrences(61))
         application = _application(database, tmp_path)
         requested = await application.request_search_pipeline(
             _request(
@@ -578,11 +690,11 @@ async def test_retained_more_than_fifty_cards_continue_without_a_future_source_e
             )
         )
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(requested.work_identifier,), worker_count=1
+            database, tmp_path, eligible_identifiers=(requested.work_identifier,)
         ):
             result = await _selected(database, requested.work_identifier, 61)
             assert result["candidates_examined"] == 61
             assert (await database.work("source"))["state"] == "leased"
             assert (await database.work(requested.work_identifier))["attempt"] == 1
             _ = await _sleeping(database, requested.work_identifier)
-            assert await database.resource_occupancy(stage_manager(database).resources.scope) == {}
+            assert active[-1].scheduler.occupied == {}

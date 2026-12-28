@@ -8,7 +8,6 @@ from typing import TypedDict
 
 import pytest
 
-from carl.cli import _activate_facebook_page_network_policy
 from carl.core.components import Component, ComponentId
 from carl.core.facebook_images import image_network_activity
 from carl.core.facebook_work import (
@@ -29,6 +28,7 @@ from carl.core.work import (
 )
 from carl.io.network_activity import network_activity_definition
 from carl.io.sqlite import Database
+from carl.work_runtime import prepare_worker_constraints
 
 
 class _ActivityContext(TypedDict):
@@ -88,7 +88,7 @@ async def test_page_policy_retires_route_and_origin_limits(tmp_path: Path) -> No
     async with Database.managed(path, initialize=True) as database:
         for constraint in old_constraints:
             await database.register_constraint(constraint, registered_at_utc_ns=1)
-        await _activate_facebook_page_network_policy(database, routing)
+        await prepare_worker_constraints(database, Path(__file__).resolve().parents[3])
         await database.begin_operation(
             operation_id="activity-operation",
             component=Component(ComponentId(("test", "network_activity")), 1, lambda: None),

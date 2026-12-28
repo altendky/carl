@@ -1,12 +1,14 @@
 """Decodo native-proxy sessions with sticky peer and cookie continuity."""
 
 import secrets
+import ssl
 import string
 import sys
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cache
 from time import monotonic
 from typing import Annotated, Protocol, final
 
@@ -115,13 +117,19 @@ class DecodoClientFactory(Protocol):
     def __call__(self, *, proxy: httpx.Proxy, verify: bool) -> httpx.AsyncClient: ...
 
 
+@cache
+def _verified_ssl_context() -> ssl.SSLContext:
+    """Reuse this fixed verified TLS policy across independent HTTP/2 clients."""
+    return httpx.create_ssl_context(verify=True, trust_env=False)
+
+
 def _default_client_factory(*, proxy: httpx.Proxy, verify: bool) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         http2=True,
         follow_redirects=False,
         trust_env=False,
         proxy=proxy,
-        verify=verify,
+        verify=_verified_ssl_context() if verify is True else verify,
     )
 
 

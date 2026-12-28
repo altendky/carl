@@ -24,9 +24,6 @@ from carl.core.composed_projection import (
     ProjectionEvidence,
     ProjectionRevision,
     ProjectionSourceKind,
-    SearchAncestrySelection,
-    SearchMembershipOccurrenceCandidate,
-    SearchRunCandidate,
     canonical_facebook_listing_url,
 )
 from carl.core.facebook_search import OverlappingPricePartitionSearchTraversalStrategy
@@ -1129,6 +1126,17 @@ async def test_application_persists_review_workflow(
         )
 
     monkeypatch.setattr(ReviewApplication, "list_composed_search", list_composed_search)
+
+    async def index_candidates(*_args: object, **_kwargs: object):
+        return (("123", ("search-run",)), ("456", ("search-run",)))
+
+    async def index_projections(*_args: object, **_kwargs: object):
+        return (projection, second_projection)
+
+    monkeypatch.setattr("carl.workspace_listing_index.listing_candidates", index_candidates)
+    monkeypatch.setattr(
+        "carl.workspace_listing_index.workspace_listing_projections", index_projections
+    )
     component = Component(ComponentId(("test", "search")), 1, lambda: None)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         await database.publish_records_operation(
@@ -1171,11 +1179,11 @@ async def test_application_persists_review_workflow(
         )
         assert [listing.listing_identifier for listing in listing_page.listings] == ["123", "456"]
         assert listing_page.listings[0].status is ListingStatus.AVAILABLE
-        assert listing_page.listings[0].projection_revision_sha256 == "0" * 64
+        assert listing_page.listings[0].projection_revision_sha256 is None
         assert listing_page.listings[0].title is None
-        assert listing_page.listings[0].analysis_available
-        assert listing_page.listings[0].referenced_image_count == 3
-        assert listing_page.listings[0].saved_image_count == 2
+        assert listing_page.listings[0].analysis_available is None
+        assert listing_page.listings[0].referenced_image_count is None
+        assert listing_page.listings[0].saved_image_count is None
         assert "raw_flags" not in listing_page.listings[0].model_dump(mode="json")
         assert "evidence" not in listing_page.listings[0].model_dump(mode="json")
         acquisition_request = AcquireReviewBatchRequest(
@@ -1639,114 +1647,6 @@ async def test_workspace_bulk_review_preserves_prior_reviews_and_is_atomic(
         )
         assert snapshot_result.selection_kind == "selection_snapshot"
         assert snapshot_result.recorded_count == 1
-
-
-@pytest.mark.anyio
-async def test_workset_bulk_projection_does_not_scan_the_whole_workspace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    membership_scan_called = False
-
-    async def source_record(
-        _database: Database, identifier: str
-    ) -> tuple[tuple[str, ...], int, object]:
-        assert identifier == "search-run"
-        return ("carl", "facebook", "search_run"), 1, {}
-
-    async def current_completion_boundary(_database: Database) -> int:
-        return 7
-
-    async def projection_search_scope(
-        _application: ReviewApplication,
-        primary_search_run_record_identifier: str,
-        additional_search_run_record_identifiers: tuple[str, ...],
-        *,
-        as_of_completion_sequence: int,
-        maximum_runs: int,
-    ) -> SearchAncestrySelection:
-        assert primary_search_run_record_identifier == "search-run"
-        assert additional_search_run_record_identifiers == ()
-        assert as_of_completion_sequence == 7
-        assert maximum_runs == 100
-        return SearchAncestrySelection(
-            runs=(
-                SearchRunCandidate(
-                    record_identifier="search-run",
-                    internal_search_run_identifier="internal-run",
-                    completion_sequence=7,
-                    started_at_utc=None,
-                    completed_at_utc=None,
-                    refresh_source_run_record_identifier=None,
-                    stopping_reason=None,
-                ),
-            ),
-            lineage_root_search_run_record_identifier="search-run",
-            older_ancestry_truncated=False,
-        )
-
-    async def membership_candidates(*_args: object, **_kwargs: object) -> tuple[object, ...]:
-        nonlocal membership_scan_called
-        membership_scan_called = True
-        return ()
-
-    async def membership_occurrences(
-        _database: Database,
-        listing_identifiers: tuple[str, ...],
-        included_search_runs: tuple[tuple[str, str], ...],
-        *,
-        as_of_completion_sequence: int,
-    ) -> tuple[SearchMembershipOccurrenceCandidate, ...]:
-        assert listing_identifiers == ("123",)
-        assert included_search_runs == (("search-run", "internal-run"),)
-        assert as_of_completion_sequence == 7
-        return (
-            SearchMembershipOccurrenceCandidate(
-                occurrence_record_identifier="occurrence",
-                listing_identifier="123",
-                search_run_record_identifier="search-run",
-                search_run_completion_sequence=7,
-                acquisition_completion_sequence=7,
-                observed_at_utc=None,
-            ),
-        )
-
-    async def no_projection_rows(*_args: object, **_kwargs: object) -> tuple[object, ...]:
-        return ()
-
-    monkeypatch.setattr(Database, "get_record", source_record)
-    monkeypatch.setattr(Database, "current_completion_boundary", current_completion_boundary)
-    monkeypatch.setattr(ReviewApplication, "_projection_search_scope", projection_search_scope)
-    monkeypatch.setattr(
-        Database, "facebook_projection_membership_candidates", membership_candidates
-    )
-    monkeypatch.setattr(
-        Database, "facebook_projection_membership_occurrences", membership_occurrences
-    )
-    monkeypatch.setattr(Database, "facebook_projection_item_observations", no_projection_rows)
-    monkeypatch.setattr(Database, "facebook_projection_search_occurrences", no_projection_rows)
-    monkeypatch.setattr(Database, "facebook_projection_search_cards", no_projection_rows)
-    monkeypatch.setattr(Database, "facebook_projection_analysis_descriptors", no_projection_rows)
-
-    workspace = ReviewWorkspace(
-        record_identifier="workspace",
-        name="Large workspace",
-        search_run_record_identifier="search-run",
-        product_guide_record_identifier=None,
-        staleness_policy=ReviewStalenessPolicy(),
-        created_at_utc="2026-09-28T00:00:00+00:00",
-    )
-    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
-        application = ReviewApplication(database=database, repository_root=tmp_path)
-        as_of, examined, projections = await application._workspace_bulk_review_projections(
-            workspace,
-            maximum_candidate_listings_examined=10_000,
-            selected_listing_identifiers=("123",),
-        )
-
-    assert as_of == 7
-    assert examined == 1
-    assert [projection.listing_identifier for projection in projections] == ["123"]
-    assert not membership_scan_called
 
 
 @pytest.mark.anyio

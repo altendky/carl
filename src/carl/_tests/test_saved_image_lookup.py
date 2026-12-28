@@ -255,14 +255,34 @@ async def test_version_eleven_migration_backfills_once_and_indexes_future_public
     _restore_version_eleven(path)
     migrations = 0
     original = Database._migrate_saved_image_lookup
+    validate = Database.validate_schema
+    validation_failures: list[RuntimeError] = []
 
     async def counted(self, connection):
         nonlocal migrations
         migrations += 1
         await original(self, connection)
 
+    async def retain_failed_validation(self: Database) -> None:
+        try:
+            await validate(self)
+        except RuntimeError as error:
+            # Keep the failed pre-upgrade frame alive: a metadata cursor left
+            # positioned on its row must not pin one pooled reader's old schema.
+            validation_failures.append(error)
+            raise
+
     monkeypatch.setattr(Database, "_migrate_saved_image_lookup", counted)
+    monkeypatch.setattr(Database, "validate_schema", retain_failed_validation)
     async with Database.managed(path) as database:
+        assert len(validation_failures) == 1
+        for _ in database._connections._readers:
+            async with database._connections.reader() as connection:
+                assert await (
+                    await connection.execute(
+                        "SELECT name FROM sqlite_schema WHERE name='saved_image_lookup'"
+                    )
+                ).fetchall() == [("saved_image_lookup",)]
         assert [
             identifier
             for identifier, _ in await database.saved_facebook_image_candidates_for_references(

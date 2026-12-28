@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from time import monotonic, time_ns
-from typing import BinaryIO, Literal, Protocol
+from typing import BinaryIO, Literal, Protocol, cast
 from uuid import uuid4
 
 import anyio
@@ -20,6 +20,7 @@ from carl.core.native_routing import (
 )
 from carl.core.resources import ResourceLease, ResourceRequest
 from carl.core.travel import TravelCoordinate
+from carl.io.local_resources import PhysicalCleanupUncertain, current_local_execution
 from carl.io.native_routing_protocol import (
     NativeRoutingBusy,
     NativeRoutingCleanupError,
@@ -38,8 +39,51 @@ from carl.io.resource_permits import (
 DEFAULT_BACKEND_MODULE: str | None = None
 DEFAULT_IDLE_TIMEOUT_SECONDS = 30.0
 _SERVICE = "native_routing_pool"
+_LOCAL_RESOURCES = "native_routing_persistent_resources"
 _UNMANAGED_LOCK = threading.Lock()
 _UNMANAGED_QUARANTINE: list[tuple["NativeProcess | None", BinaryIO, BinaryIO]] = []
+
+
+class LocalPersistentResources(Protocol):
+    def reserve_persistent(
+        self, identifier: str, resources: tuple[ResourceRequest, ...]
+    ) -> bool: ...
+
+    def release_persistent(self, identifier: str) -> None: ...
+
+
+def bind_local_persistent_resources(
+    manager: ResourceManager, resources: LocalPersistentResources
+) -> None:
+    existing = manager.get_or_create_service(_LOCAL_RESOURCES, lambda: resources)
+    if existing is not resources:
+        raise ValueError(
+            "Native routing persistent resources already belong to another coordinator"
+        )
+
+
+def _missing_local_resources() -> LocalPersistentResources:
+    raise RuntimeError("The execution worker must bind native routing to its resource coordinator")
+
+
+@asynccontextmanager
+async def managed_local_persistent_resources(
+    manager: ResourceManager, resources: LocalPersistentResources
+) -> AsyncGenerator[None]:
+    """Drain physical engines before retiring a coordinator's persistent credits."""
+
+    bind_local_persistent_resources(manager, resources)
+    try:
+        yield
+    finally:
+        pool = manager.existing_service(_SERVICE)
+        if pool is not None:
+            await manager.release_service(_SERVICE, cast("NativeRoutingPool", pool).aclose)
+
+        async def unbind() -> None:
+            pass
+
+        await manager.release_service(_LOCAL_RESOURCES, unbind)
 
 
 class NativeProcess(Protocol):
@@ -80,6 +124,7 @@ class _Query:
     cancelled: bool = False
     result: tuple[NativeRoutingMetric, ...] | None = None
     failure: Literal["timeout", "unavailable", "cancelled"] | None = None
+    physical_uncertain: bool = False
 
 
 @dataclass(slots=True)
@@ -100,6 +145,7 @@ class _Engine:
     unknown_process: bool = False
     idle_since: float = field(default_factory=monotonic)
     failure: str | None = None
+    local_reservation: str | None = None
 
 
 @dataclass(slots=True)
@@ -176,6 +222,13 @@ class NativeBorrow:
         finally:
             self._querying = False
 
+    def _require_physical_cleanup(self, command: _Query) -> None:
+        if command.physical_uncertain:
+            local = current_local_execution()
+            if local is not None:
+                local.invalidate("cpu")
+            raise PhysicalCleanupUncertain("Native routing query cleanup is unconfirmed")
+
     @resource_operation("cpu")
     async def _query(
         self,
@@ -187,9 +240,16 @@ class NativeBorrow:
     ) -> tuple[NativeRoutingMetric, ...]:
         self._require_active()
         token = self._engine.token
-        if token is None or not await self.pool.manager.database.validate_resource_permit(
-            token=token, owner=self.pool.manager.owner, now_utc_ns=time_ns()
-        ):
+        valid = (
+            self._engine.local_reservation is not None
+            and self.pool.manager.execution_owner_descriptor is not None
+            if self.pool._local_resources is not None
+            else token is not None
+            and await self.pool.manager.database.validate_resource_permit(
+                token=token, owner=self.pool.manager.owner, now_utc_ns=time_ns()
+            )
+        )
+        if not valid:
             self._engine.stop = self._engine.closing = True
             self._engine.wake.set()
             raise NativeRoutingBorrowExpired("Native routing residency expired before dispatch")
@@ -212,15 +272,23 @@ class NativeBorrow:
             if command.scope is not None:
                 command.scope.cancel()
             # The root owner and physical child retain this CPU guard until done.
-            with anyio.fail_after(
-                self.pool.startup_timeout_seconds
-                + timeout_seconds
-                + self.pool.cleanup_timeout_seconds
-                + 5,
-                shield=True,
-            ):
-                await command.done.wait()
+            try:
+                with anyio.fail_after(
+                    self.pool.startup_timeout_seconds
+                    + timeout_seconds
+                    + self.pool.cleanup_timeout_seconds
+                    + 5,
+                    shield=True,
+                ):
+                    await command.done.wait()
+            except TimeoutError:
+                if self.pool._local_resources is not None:
+                    command.physical_uncertain = True
+                    self._require_physical_cleanup(command)
+                raise
+            self._require_physical_cleanup(command)
             raise
+        self._require_physical_cleanup(command)
         if command.failure == "timeout":
             raise TimeoutError("Native routing query timed out")
         if command.failure == "cancelled":
@@ -263,8 +331,17 @@ class NativeRoutingPool:
         ):
             raise ValueError("Native routing lifecycle timeouts must be positive")
         self._process_factory = process_factory
+        self._local_resources = (
+            manager.get_or_create_service(_LOCAL_RESOURCES, _missing_local_resources)
+            if manager.execution_owner_descriptor is not None
+            else None
+        )
         self._engines: list[_Engine] = []
         self._closing = False
+        if self._local_resources is not None:
+            existing = manager.get_or_create_service(_SERVICE, lambda: self)
+            if existing is not self:
+                raise NativeRoutingBusy
         manager.register_closer(f"{_SERVICE}:{id(self)}", self.aclose)
 
     @property
@@ -406,6 +483,10 @@ class NativeRoutingPool:
             )
             engine.stop = True
         finally:
+            if self._local_resources is not None and engine.stop:
+                command.physical_uncertain = True
+                await self._drain_engine(engine, resident_descriptor)
+                command.physical_uncertain = engine.quarantined
             # Never wake a caller whose stage may seal while our FD still pins it.
             os.close(command.descriptor)
             command.scope = None
@@ -427,6 +508,9 @@ class NativeRoutingPool:
         return process.is_closed()
 
     async def _own(self, engine: _Engine) -> None:
+        if self._local_resources is not None:
+            await self._own_local(engine)
+            return
         token, descriptor = str(uuid4()), None
         engine.token = token
         lease: ResourceLease | None = None
@@ -455,52 +539,91 @@ class NativeRoutingPool:
                     anyio.create_task_group() as tasks,
                 ):
                     _ = tasks.start_soon(self._renew, engine, permit)
-                    engine.admitted = True
-                    engine.ready.set()
                     try:
-                        while not engine.stop:
-                            command = engine.command
-                            if command is not None:
-                                await self._run_query(engine, descriptor, command)
-                                continue
-                            remaining = self.idle_timeout_seconds - (
-                                monotonic() - engine.idle_since
-                            )
-                            if remaining <= 0:
-                                break
-                            wake = engine.wake
-                            with anyio.move_on_after(remaining):
-                                await wake.wait()
-                            if wake is engine.wake:
-                                engine.wake = anyio.Event()
+                        await self._serve(engine, descriptor)
                     finally:
-                        engine.closing = True
-                        with anyio.move_on_after(self.cleanup_timeout_seconds, shield=True):
-                            while not await self._dispose(engine):
-                                engine.quarantined = True
-                                await anyio.sleep(self.poll_seconds)
-                        if engine.unknown_process or (
-                            engine.process is not None and not engine.process.is_closed()
-                        ):
-                            engine.quarantined = True
-                            engine.quarantine_descriptor = os.dup(descriptor)
-                        else:
-                            engine.quarantined = False
                         tasks.cancel_scope.cancel()
         except BaseException as error:
             engine.failure = type(error).__name__
         finally:
-            engine.closing = True
-            if engine.command is not None:
+            self._finish_owner(engine)
+
+    async def _own_local(self, engine: _Engine) -> None:
+        resources = self._local_resources
+        assert resources is not None
+        descriptor = None
+        try:
+            token = str(uuid4())
+            engine.token = token
+            if not resources.reserve_persistent(token, (ResourceRequest(name="routing_engines"),)):
+                return
+            engine.local_reservation = token
+            owner = self.manager.execution_owner_descriptor
+            if owner is None:
+                raise ResourceLeaseLost("Native routing requires its execution owner")
+            descriptor = os.dup(owner)
+            await self._serve(engine, descriptor)
+        except BaseException as error:
+            engine.failure = type(error).__name__
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            if engine.local_reservation is not None and not engine.quarantined:
+                resources.release_persistent(engine.local_reservation)
+                engine.local_reservation = None
+            self._finish_owner(engine)
+
+    async def _serve(self, engine: _Engine, descriptor: int) -> None:
+        engine.admitted = True
+        engine.ready.set()
+        try:
+            while not engine.stop:
                 command = engine.command
-                os.close(command.descriptor)
-                command.failure = "unavailable"
-                engine.command = None
-                command.done.set()
-            engine.ready.set()
-            if not engine.quarantined and engine in self._engines:
-                self._engines.remove(engine)
-            engine.done.set()
+                if command is not None:
+                    await self._run_query(engine, descriptor, command)
+                    continue
+                remaining = self.idle_timeout_seconds - (monotonic() - engine.idle_since)
+                if remaining <= 0:
+                    break
+                wake = engine.wake
+                with anyio.move_on_after(remaining):
+                    await wake.wait()
+                if wake is engine.wake:
+                    engine.wake = anyio.Event()
+        finally:
+            if engine.quarantine_descriptor is None:
+                await self._drain_engine(engine, descriptor)
+
+    async def _drain_engine(self, engine: _Engine, descriptor: int) -> None:
+        engine.closing = True
+        with anyio.move_on_after(self.cleanup_timeout_seconds, shield=True):
+            while not await self._dispose(engine):
+                engine.quarantined = True
+                await anyio.sleep(self.poll_seconds)
+        if engine.unknown_process or (
+            engine.process is not None and not engine.process.is_closed()
+        ):
+            engine.quarantined = True
+            if engine.quarantine_descriptor is None:
+                engine.quarantine_descriptor = os.dup(descriptor)
+        else:
+            engine.quarantined = False
+            if engine.quarantine_descriptor is not None:
+                os.close(engine.quarantine_descriptor)
+                engine.quarantine_descriptor = None
+
+    def _finish_owner(self, engine: _Engine) -> None:
+        engine.closing = True
+        if engine.command is not None:
+            command = engine.command
+            os.close(command.descriptor)
+            command.failure = "unavailable"
+            engine.command = None
+            command.done.set()
+        engine.ready.set()
+        if not engine.quarantined and engine in self._engines:
+            self._engines.remove(engine)
+        engine.done.set()
 
     async def aclose(self) -> None:
         self._closing = True
@@ -525,7 +648,11 @@ class NativeRoutingPool:
                     if engine.quarantine_descriptor is not None:
                         os.close(engine.quarantine_descriptor)
                         engine.quarantine_descriptor = None
-                    if engine.token is not None:
+                    if engine.local_reservation is not None:
+                        assert self._local_resources is not None
+                        self._local_resources.release_persistent(engine.local_reservation)
+                        engine.local_reservation = None
+                    elif engine.token is not None:
                         async with self.manager.execution_guard(
                             engine.token, owner=self.manager.owner
                         ):
