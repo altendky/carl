@@ -255,7 +255,9 @@ def build_travel_stage_registry(dependencies: TravelStageDependencies) -> StageH
         if isinstance(action, Complete):
             if len(action.estimates) != 1:
                 raise ValueError("Travel stage returned a mismatched estimate count")
-            return travel_refresh_outcome(work, action.estimates[0], legacy)
+            return travel_refresh_outcome(
+                work, action.estimates[0], legacy, origin_identity=action.origin_identity
+            )
         assert isinstance(action, (Geocode, Matrix))
         checkpoint = await checkpoint_travel_state(
             database, step.state, new_identifier=dependencies.new_identifier

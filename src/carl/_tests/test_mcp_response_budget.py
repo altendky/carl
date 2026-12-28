@@ -7,7 +7,14 @@ from typing import Any
 import anyio
 import pytest
 from mcp import Client
-from mcp.types import Annotations, CallToolResult, ContentBlock, ImageContent, TextContent
+from mcp.types import (
+    Annotations,
+    CallToolResult,
+    ContentBlock,
+    ImageContent,
+    TextContent,
+    ToolAnnotations,
+)
 from pydantic import ValidationError
 
 from carl._tests.mcp_response_helpers import tool_response_page, visible_tool_value
@@ -537,3 +544,42 @@ async def test_pending_response_does_not_block_lease_maintenance() -> None:
         result = await server.call_tool(name, {})
         assert isinstance(result, CallToolResult) and not result.is_error
         assert response_bytes(result) < 24_000
+
+
+@pytest.mark.anyio
+async def test_pending_response_does_not_block_declared_reads_or_evict_unread_pages() -> None:
+    store = ToolResponseStore(soft_max_entries=1)
+    server = BudgetedMCPServer(name="test", response_store=store)
+    original = store.bound(
+        "prior", CallToolResult(content=[TextContent(type="text", text="x" * 100_000)])
+    )
+    assert isinstance(original, CallToolResult)
+    original_page = _page(original)
+    calls: list[str] = []
+
+    async def read_status() -> _Payload:
+        calls.append("read")
+        return _Payload(value="ready")
+
+    async def read_details() -> _Payload:
+        calls.append("details")
+        return _Payload(value="retained evidence" * 10_000)
+
+    async def mutate() -> _Payload:
+        calls.append("mutate")
+        return _Payload(value="changed")
+
+    server.add_tool(read_status, annotations=ToolAnnotations(read_only_hint=True))
+    server.add_tool(read_details, annotations=ToolAnnotations(read_only_hint=True))
+    server.add_tool(mutate, annotations=ToolAnnotations(read_only_hint=False))
+    status = await server.call_tool("read_status", {})
+    assert isinstance(status, CallToolResult) and not status.is_error
+    assert status.structured_content == {"value": "ready", "lease": None}
+    details = await server.call_tool("read_details", {})
+    assert isinstance(details, CallToolResult) and not details.is_error
+    assert _page(details).tool_name == "read_details"
+    assert response_bytes(details) <= store.target_bytes
+    blocked = await server.call_tool("mutate", {})
+    assert isinstance(blocked, CallToolResult) and blocked.is_error
+    assert calls == ["read", "details"]
+    assert store.get_page(original_page.cursor) == original_page

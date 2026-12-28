@@ -98,6 +98,7 @@ def _rows(path: Path) -> dict[str, tuple[tuple[object, ...], ...]]:
                             if row[1]
                             not in {
                                 "acquisition_resource_identity_json",
+                                "logical_cancel_pending",
                                 "parent_work_identifier",
                                 "scheduling_json",
                                 "progress_waiting",
@@ -114,8 +115,17 @@ def _rows(path: Path) -> dict[str, tuple[tuple[object, ...], ...]]:
             for (name,) in connection.execute(
                 "SELECT name FROM sqlite_schema WHERE type='table' AND name!='schema_metadata'"
             )
-            if name not in {"work_scheduling", "work_consumer_edges", "consumer_group_progress"}
-            and not name.startswith(("fair_", "work_progress_", "progress_", "scheduler_"))
+            if name
+            not in {
+                "work_scheduling",
+                "work_consumer_edges",
+                "consumer_group_progress",
+                "execution_coordinator",
+                "review_listing_retractions",
+            }
+            and not name.startswith(
+                ("fair_", "work_progress_", "progress_", "scheduler_", "logical_")
+            )
         }
 
 
@@ -123,7 +133,7 @@ def _assert_current_schema(path: Path) -> None:
     with closing(sqlite3.connect(path)) as connection:
         actual = dict(connection.execute("SELECT key, value FROM schema_metadata"))
         assert actual == Database._expected_metadata()
-        assert sqlite.DATABASE_SCHEMA.version == 24
+        assert sqlite.DATABASE_SCHEMA.version == 30
         assert actual["schema_version"] == Database._expected_metadata()["schema_version"]
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         for name, expected in _INDEX_COLUMNS.items():
@@ -267,7 +277,7 @@ def _copy_seed_to_legacy(seed: Path, path: Path) -> None:
             available = {row[1] for row in source.execute(f'PRAGMA table_info("{name}")')}
             assert set(columns) <= available
             added_columns = {
-                "work_items": {"acquisition_resource_identity_json"},
+                "work_items": {"acquisition_resource_identity_json", "logical_cancel_pending"},
                 "work_requests": {"parent_work_identifier", "scheduling_json"},
                 "work_stages": {"progress_waiting", "wait_entered_at_utc_ns"},
             }.get(name, set())

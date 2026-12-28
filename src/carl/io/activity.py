@@ -299,8 +299,8 @@ def _scheduler_resources(snapshot: ActivitySnapshot) -> Table:
             "unknown" if resource.capacity is None else str(resource.capacity),
             str(resource.held_units)
             if resource.complete
-            else f"{resource.held_units} recorded (partial)",
-            str(resource.expired_held_units),
+            else f"{resource.held_units} last observed",
+            str(resource.expired_held_units) if resource.complete else "unknown",
             "unknown"
             if resource.oldest_held_age_ns is None
             else _duration(resource.oldest_held_age_ns),
@@ -416,6 +416,15 @@ def activity_dashboard(snapshot: ActivitySnapshot, database: Path) -> Renderable
     heading.append(f"  {observed}  •  recent window {recent}\n")
     heading.append(str(database))
     heading.append("\nLogical leases are work ownership; held units remain charged during cleanup.")
+    if snapshot.execution_owner_active is not None:
+        heading.append(
+            "\nExecution owner: " + ("lock held" if snapshot.execution_owner_active else "absent"),
+            style="cyan" if snapshot.execution_owner_active else "bold red",
+        )
+    if snapshot.execution_recovery_required:
+        heading.append("; interrupted logical work awaits recovery", style="bold red")
+    if snapshot.execution_status_hint is not None:
+        heading.append("\n" + snapshot.execution_status_hint, style="yellow")
     if snapshot.work_kind_groups_truncated or snapshot.network_path_groups_truncated:
         heading.append(
             "\nKind/path groups are truncated; shown group totals are partial.", style="yellow"
@@ -424,9 +433,15 @@ def activity_dashboard(snapshot: ActivitySnapshot, database: Path) -> Renderable
         coverage = snapshot.scheduler.coverage
         stages = snapshot.scheduler.stage_counts
         heading.append(
-            f"\nDatabase stages: {stages.running} recorded running, {stages.pending} pending, "
-            f"{stages.progress_waiting} waiting for progress"
-            + (" (partial counts)" if not stages.complete else "")
+            (
+                f"\nDatabase stages: {stages.running} recorded running, {stages.pending} pending, "
+                f"{stages.progress_waiting} waiting for progress"
+            )
+            if stages.complete
+            else (
+                f"\nLast observed stages: {stages.running} running, {stages.pending} pending, "
+                f"{stages.progress_waiting} waiting for progress (current counts unavailable)"
+            )
         )
         heading.append(
             f"\nScheduler coverage: {coverage.method}; {coverage.examined_rows} rows examined"

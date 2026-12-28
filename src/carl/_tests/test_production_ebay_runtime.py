@@ -4,7 +4,9 @@
 # pyright: reportPrivateUsage=false
 
 import json
-from dataclasses import replace
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import time_ns
 from uuid import uuid4
@@ -21,9 +23,13 @@ from carl.core.configuration import EbayItemConfiguration, EbaySearchConfigurati
 from carl.core.ebay import CollectEbaySearchPayload, EbaySearchRequest, collect_ebay_search_work
 from carl.core.ebay_items import CollectEbayItemPayload, EbayItemRequest, collect_ebay_item_work
 from carl.core.models import JsonValue
+from carl.core.stages import StageDefinition
 from carl.core.work import WorkDefinition, WorkRequester
 from carl.io.http_checkpoints import HttpCheckpoint
 from carl.io.httpx import Acquisition, AcquisitionFailure, IdentifierFactory
+from carl.io.logical_phase import LogicalPhaseHooks, PhaseRunner
+from carl.io.logical_residents import LogicalResidentPool
+from carl.io.logical_runtime import LogicalRuntime
 from carl.io.sqlite import Database
 from carl.io.stage_workers import StageHandlerRegistry
 
@@ -35,7 +41,15 @@ def anyio_backend(request: pytest.FixtureRequest) -> str:
     return str(request.param)
 
 
-def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sessions: _Sessions) -> None:
+@dataclass
+class _Observed:
+    runtimes: list[LogicalRuntime] = field(default_factory=list)
+    opened: list[tuple[str, str, str]] = field(default_factory=list)
+    retired: list[tuple[str, str, str]] = field(default_factory=list)
+    phases: list[StageDefinition] = field(default_factory=list)
+
+
+def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sessions: _Sessions) -> _Observed:
     original = work_runtime.build_session_stage_registry
 
     def build(
@@ -58,6 +72,41 @@ def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sessions: _Session
 
     monkeypatch.setattr(work_runtime, "build_session_stage_registry", build)
     monkeypatch.setattr(work_runtime, "user_directories", lambda: _directories(tmp_path))
+    observed = _Observed()
+    reconcile = LogicalRuntime._reconcile
+    register = LogicalResidentPool.register
+    unregister = LogicalResidentPool.unregister
+    scope = LogicalPhaseHooks.scope
+
+    async def observe(runtime: LogicalRuntime) -> None:
+        if not observed.runtimes or observed.runtimes[-1] is not runtime:
+            observed.runtimes.append(runtime)
+        await reconcile(runtime)
+
+    def opened(pool: LogicalResidentPool, work: str, operation: str, session: str) -> bool:
+        existed = pool.owns(session)
+        admitted = register(pool, work, operation, session)
+        if admitted and not existed:
+            observed.opened.append((work, operation, session))
+        return admitted
+
+    async def retired(pool: LogicalResidentPool, work: str, operation: str, session: str) -> None:
+        await unregister(pool, work, operation, session)
+        observed.retired.append((work, operation, session))
+
+    @asynccontextmanager
+    async def phase(
+        hooks: LogicalPhaseHooks, runner: PhaseRunner, definition: StageDefinition
+    ) -> AsyncGenerator[None]:
+        async with scope(hooks, runner, definition):
+            observed.phases.append(definition)
+            yield
+
+    monkeypatch.setattr(LogicalRuntime, "_reconcile", observe)
+    monkeypatch.setattr(LogicalResidentPool, "register", opened)
+    monkeypatch.setattr(LogicalResidentPool, "unregister", retired)
+    monkeypatch.setattr(LogicalPhaseHooks, "scope", phase)
+    return observed
 
 
 async def _enqueue(database: Database, *, item: bool) -> WorkDefinition:
@@ -115,11 +164,11 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
         ]
     )
     sessions = _Sessions(responses)
-    _install(monkeypatch, tmp_path, sessions)
+    observed = _install(monkeypatch, tmp_path, sessions)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         definition = await _enqueue(database, item=item)
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,), worker_count=1
+            database, tmp_path, eligible_identifiers=(definition.identifier,)
         ):
             work = await _completed(database, definition.identifier)
         assert work["attempt"] == 1
@@ -132,35 +181,38 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
                 header.name == b"x-pl-config" and header.value == b"resident-pagination-token"
                 for header in plans[-1].headers
             )
+        runtime = observed.runtimes[-1]
+        snapshot = await runtime.storage.load(definition.identifier)
+        assert snapshot is not None and snapshot.state == "completed"
+        operation = snapshot.execution.operation_identifier
+        resident = definition.identifier
+        assert observed.opened == observed.retired == [(definition.identifier, operation, resident)]
+        assert runtime.residents.active_count == 0 and runtime.scheduler.occupied == {}
+        assert len(observed.phases) == 1 + 2 * len(plans)
+        assert all(phase.resident_session_identifier == resident for phase in observed.phases)
         async with database._connections.reader() as connection:
-            residents = await (
-                await connection.execute(
-                    "SELECT id,operation_id,generation,state FROM resident_sessions WHERE work_item_id=?",
-                    (definition.identifier,),
-                )
-            ).fetchall()
-            assert len(residents) == 1
-            resident, operation, generation, state = residents[0]
-            assert generation == 1 and state == "closed"
-            phases = await (
-                await connection.execute(
-                    "SELECT json_extract(definition_json,'$.resident_session_identifier'),state "
-                    "FROM work_stages WHERE work_item_id=?",
-                    (definition.identifier,),
-                )
-            ).fetchall()
-            assert len(phases) == 1 + 2 * len(plans)
-            assert all(tuple(phase) == (resident, "completed") for phase in phases)
+            for table in (
+                "resident_sessions",
+                "work_stages",
+                "resident_request_charges",
+                "resource_permits",
+            ):
+                assert await (
+                    await connection.execute(f"SELECT count(*) FROM {table}")
+                ).fetchone() == (0,)
             charges = await (
                 await connection.execute(
-                    "SELECT request_identity_json,ordinal,maximum_attempts,resident_id "
-                    "FROM resident_request_charges WHERE operation_id=? "
-                    "ORDER BY request_identity_json,ordinal",
-                    (operation,),
+                    "SELECT charge.budget_identifier,charge.ordinal,budget.maximum_attempts "
+                    "FROM logical_request_authorizations AS charge JOIN logical_request_budgets AS budget "
+                    "USING(work_item_id,budget_identifier) WHERE charge.work_item_id=? "
+                    "ORDER BY charge.budget_identifier,charge.ordinal",
+                    (definition.identifier,),
                 )
             ).fetchall()
             assert len(charges) == len(plans)
-            assert all(charge[2] == 2 and charge[3] == resident for charge in charges)
+            assert all(
+                charge[2] == 2 and json.loads(str(charge[0]))[0] == operation for charge in charges
+            )
             assert [charge[1] for charge in charges] == ([1, 2] if item else [1, 2, 1, 2, 1])
             activities = await (
                 await connection.execute(
@@ -168,13 +220,20 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
                     (operation,),
                 )
             ).fetchall()
-            assert len(activities) == len(plans)
-            assert all(tuple(activity) == (resident, "completed") for activity in activities)
+            assert activities == []
         assert (await database.operation(str(operation)))["state"] == "completed"
         acquisitions = await database.records_by_kind(("carl", "http", "acquisition"))
         assert len(acquisitions) == len(plans)
+        admitted_activities = {
+            f"{phase.network_activity.identifier}:stage:{phase.identifier}"
+            for phase in observed.phases
+            if phase.network_activity is not None
+        }
+        assert len(admitted_activities) == len(plans)
         for identifier, acquisition in acquisitions:
             assert isinstance(acquisition, dict)
+            assert acquisition["network_activity_identifier"] in admitted_activities
+            assert isinstance(acquisition["network_activity_admitted_at_utc_ns"], int)
             producer, _, outputs = await database.object_operation_relations(identifier)
             assert (producer == operation) is item
             assert any(output.object_identifier == identifier for output in outputs)
@@ -190,7 +249,7 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
             assert (await database.work(extraction))["state"] == "pending"
         # Reopening the real dispatcher cannot rerun completed work or its excluded followups.
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,), worker_count=1
+            database, tmp_path, eligible_identifiers=(definition.identifier,)
         ):
             await anyio.sleep(0.1)
         assert len(sessions.clients) == 1
@@ -205,7 +264,7 @@ async def test_production_runtime_reentry_rebinds_resident_without_resetting_dis
         if item
         else [(b"home", 200), (b"home", 200), (_html(), 200)]
     )
-    _install(monkeypatch, tmp_path, sessions)
+    observed = _install(monkeypatch, tmp_path, sessions)
     original = ebay_stages.checkpoint_acquisition
     captured = anyio.Event()
 
@@ -223,37 +282,40 @@ async def test_production_runtime_reentry_rebinds_resident_without_resetting_dis
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         definition = await _enqueue(database, item=item)
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,), worker_count=1
+            database, tmp_path, eligible_identifiers=(definition.identifier,)
         ):
             with anyio.fail_after(20):
                 await captured.wait()
         assert len(sessions.clients) == 1 and sessions.clients[0].closed
         async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,), worker_count=1
+            database, tmp_path, eligible_identifiers=(definition.identifier,)
         ):
             work = await _completed(database, definition.identifier)
         assert work["attempt"] == 1
         assert len(sessions.clients) == 2 and all(client.closed for client in sessions.clients)
         assert not sessions.responses
+        assert len(observed.opened) == len(observed.retired) == 2
+        assert observed.opened == observed.retired
+        assert observed.opened[0] == observed.opened[1]
+        assert all(
+            runtime.residents.active_count == 0 and runtime.scheduler.occupied == {}
+            for runtime in observed.runtimes
+        )
         async with database._connections.reader() as connection:
-            residents = await (
+            charges = await (
                 await connection.execute(
-                    "SELECT id,generation,state FROM resident_sessions WHERE work_item_id=? ORDER BY generation",
+                    "SELECT budget_identifier,ordinal FROM logical_request_authorizations "
+                    "WHERE work_item_id=? ORDER BY ordinal",
                     (definition.identifier,),
                 )
             ).fetchall()
-            assert [row[1] for row in residents] == [1, 2]
-            assert residents[-1][2] == "closed"
-            charges = await (
-                await connection.execute(
-                    "SELECT charge.ordinal,charge.resident_id FROM resident_request_charges AS charge "
-                    "JOIN work_operations AS owner ON owner.operation_id=charge.operation_id "
-                    "WHERE owner.work_item_id=? AND charge.request_identity_json=? ORDER BY ordinal",
-                    (
-                        definition.identifier,
-                        json.dumps(["ebay", "item" if item else "homepage"], separators=(",", ":")),
-                    ),
-                )
-            ).fetchall()
-            assert [row[0] for row in charges] == [1, 2]
-            assert [row[1] for row in charges] == [row[0] for row in residents]
+            dispatches = [
+                row
+                for row in charges
+                if json.loads(str(row[0]))[1] == ["ebay", "item" if item else "homepage"]
+            ]
+            assert [row[1] for row in dispatches] == [1, 2]
+            assert all(json.loads(str(row[0]))[0] == observed.opened[0][1] for row in dispatches)
+            assert await (
+                await connection.execute("SELECT count(*) FROM resident_request_charges")
+            ).fetchone() == (0,)

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from time import time_ns
 from uuid import NAMESPACE_URL, uuid5
 
+from pydantic import ValidationError
+
 from carl.core.components import Component, ComponentId, Registry
 from carl.core.facebook_images import (
     COLLECT_IMAGE_WORK_KIND,
@@ -15,6 +17,7 @@ from carl.core.facebook_images import (
     CollectImagePayload,
     ExtractImagePayload,
     GalleryImageReference,
+    ImageReuseCandidateIndex,
     SavedImageCandidate,
     VerifiedImage,
     facebook_image_url_expiry_utc_ns,
@@ -100,8 +103,14 @@ class ImageWorkerDependencies:
 async def validate_saved_image_results(
     database: Database,
     saved: tuple[tuple[str, dict[str, JsonValue]], ...],
+    *,
+    references: tuple[GalleryImageReference, ...] | None = None,
 ) -> tuple[tuple[str, dict[str, JsonValue]], ...]:
     """Saved metadata is reusable only while the retained bytes still verify."""
+    if references is not None:
+        selected = await _validate_selected_image_results(database, saved, references)
+        if selected is not None:
+            return selected
     available: list[tuple[str, dict[str, JsonValue]]] = []
     verified: dict[str, bool] = {}
     for identifier, value in saved:
@@ -115,6 +124,65 @@ async def validate_saved_image_results(
         if verified[artifact_identifier]:
             available.append((identifier, value))
     return tuple(available)
+
+
+async def _validate_selected_image_results(
+    database: Database,
+    saved: tuple[tuple[str, dict[str, JsonValue]], ...],
+    references: tuple[GalleryImageReference, ...],
+) -> tuple[tuple[str, dict[str, JsonValue]], ...] | None:
+    candidates: list[SavedImageCandidate] = []
+    rows: dict[int, tuple[int, str]] = {}
+    identifiers: set[str] = set()
+    try:
+        for position, (identifier, value) in enumerate(saved):
+            artifact = value.get("image_artifact_identifier")
+            if not isinstance(artifact, str):
+                continue
+            if identifier in identifiers:
+                # Removing failed duplicate IDs can change NULL-photo tie order.
+                return None
+            identifiers.add(identifier)
+            candidate = SavedImageCandidate.model_validate(
+                {
+                    "image_result_record_identifier": identifier,
+                    "source_photo_id": value.get("source_photo_id"),
+                    "original_url": value.get("original_url"),
+                    "width": value.get("width"),
+                    "height": value.get("height"),
+                }
+            )
+            candidates.append(candidate)
+            rows[id(candidate)] = position, artifact
+    except ValidationError:
+        # Previously missing files were discarded before metadata parsing.
+        # Preserve that behavior, and available malformed metadata errors, by
+        # falling back before performing any selective physical checks.
+        return None
+    index = ImageReuseCandidateIndex(tuple(candidates))
+    verified: dict[str, bool] = {}
+    selected: set[int] = set()
+    shapes: dict[tuple[str | None, str, int | None, int | None], int | None] = {}
+    for reference in references:
+        shape = (
+            reference.photo_id,
+            reference.original_url,
+            reference.declared_width,
+            reference.declared_height,
+        )
+        if shape not in shapes:
+            winner = None
+            for candidate, _ in index.choices(reference):
+                position, artifact = rows[id(candidate)]
+                if artifact not in verified:
+                    verified[artifact] = await image_artifact_available(database, artifact)
+                if verified[artifact]:
+                    winner = position
+                    break
+            shapes[shape] = winner
+        if (winner := shapes[shape]) is not None:
+            selected.add(winner)
+    return tuple(value for position, value in enumerate(saved) if position in selected)
 
 
 async def publish_shared_image_reuses(
@@ -156,7 +224,11 @@ async def publish_shared_image_reuses(
                 tuple(reference for _, reference in references[offset : offset + 1000])
             )
         )
-    saved = await validate_saved_image_results(database, tuple(values.items()))
+    saved = await validate_saved_image_results(
+        database,
+        tuple(values.items()),
+        references=tuple(reference for _, reference in references),
+    )
     candidates = tuple(
         SavedImageCandidate.model_validate(
             {
@@ -413,6 +485,7 @@ async def prepare_image_collection(
         await dependencies.database.saved_facebook_image_candidates_for_references(
             (payload.reference,)
         ),
+        references=(payload.reference,),
     )
     values = dict(saved)
     candidates = tuple(

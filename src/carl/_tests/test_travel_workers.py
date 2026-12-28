@@ -27,6 +27,9 @@ class Service:
         self.estimate = estimate
         self.calls: list[tuple[tuple[TravelDestination, ...], str]] = []
 
+    async def origin_identity(self) -> str:
+        return "origin-fingerprint"
+
     async def refresh_many(
         self, destinations: Sequence[TravelDestination], *, expected_origin_identity: str
     ) -> tuple[TravelEstimate, ...]:

@@ -67,6 +67,7 @@ from carl.io.geonames import (
     prepare_geonames_build,
     publish_geonames_candidate,
 )
+from carl.io.local_resources import current_local_execution
 from carl.io.native_build_protocol import NativeBuildCleanupError
 from carl.io.native_builds import BuildCommandCapture, run_native_build_command
 from carl.io.osrm_build import (
@@ -165,7 +166,12 @@ async def prepare_dataset_setup(
     resources = current_resource_manager()
     if resources is None:
         raise ValueError("Dataset setup requires its managed resource context")
-    if request.provider == "osrm" and request.threads > resources.capacities["cpu"]:
+    local = current_local_execution()
+    if (
+        request.provider == "osrm"
+        and request.threads > resources.capacities["cpu"]
+        and (local is None or "cpu" not in local.unmetered_resources)
+    ):
         raise TravelDataFailure(
             "osrm_cpu_capacity_exceeded",
             "Requested build threads exceed the configured CPU capacity.",

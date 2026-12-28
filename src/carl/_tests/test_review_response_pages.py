@@ -16,6 +16,8 @@ from carl.core.review_response_pages import (
     GetReviewBatchPageRequest,
     paged_review_acquisition,
     review_batch_page,
+    travel_batch_cursor,
+    travel_batch_cursor_record_identifier,
     workspace_batch_cursor,
     workspace_batch_cursor_record_identifier,
 )
@@ -92,7 +94,7 @@ def test_acquisition_first_page_preserves_full_claim_and_stored_evidence() -> No
     assert response.batch.next_cursor is not None
     assert response.has_more and response.batch.has_more
     assert response.batch.total_items == 100
-    assert 1 <= response.batch.returned_items <= 5
+    assert 1 <= response.batch.returned_items <= 10
     assert response.response_bytes == len(response.model_dump_json().encode("utf-8"))
     assert (
         response.response_bytes <= response.response_byte_budget == REVIEW_RESPONSE_PAGE_BYTE_BUDGET
@@ -199,10 +201,17 @@ def test_large_workspace_cursor_is_replaced_by_durable_batch_reference_on_every_
         .rstrip("=")
     )
     assert len(raw_cursor) > 6_000
-    batch = source.batch.model_copy(update={"next_cursor": raw_cursor})
+    batch = source.batch.model_copy(
+        update={"next_cursor": raw_cursor, "travel_refresh_next_cursor": raw_cursor}
+    )
     response = paged_review_acquisition(source.model_copy(update={"batch": batch}), limit=10)
     assert response.lease is source.lease
     assert response.batch.workspace_next_cursor == "batch:batch"
+    assert response.batch.travel_refresh_next_cursor == "travel-batch:batch"
+    assert (
+        travel_batch_cursor_record_identifier(response.batch.travel_refresh_next_cursor)
+        == batch.record_identifier
+    )
     assert (
         workspace_batch_cursor_record_identifier(response.batch.workspace_next_cursor)
         == batch.record_identifier
@@ -216,6 +225,7 @@ def test_large_workspace_cursor_is_replaced_by_durable_batch_reference_on_every_
         page = review_batch_page(batch, cursor=cursor, limit=10)
         assert page.offset == len(seen)
         assert page.workspace_next_cursor == "batch:batch"
+        assert page.travel_refresh_next_cursor == "travel-batch:batch"
         assert page.response_bytes <= REVIEW_RESPONSE_PAGE_BYTE_BUDGET
         if page.next_cursor is not None:
             minimum_returned = min(minimum_returned, len(page.items))
@@ -229,6 +239,28 @@ def test_large_workspace_cursor_is_replaced_by_durable_batch_reference_on_every_
     restored = ReviewBatch.model_validate_json(batch.model_dump_json())
     assert workspace_batch_cursor(restored) == response.batch.workspace_next_cursor
     assert restored.next_cursor == raw_cursor
+    assert restored.travel_refresh_next_cursor == raw_cursor
+    assert travel_batch_cursor(restored) == response.batch.travel_refresh_next_cursor
+
+
+@pytest.mark.parametrize("cursor", [None, "legacy-base64-cursor", "continuation", "batch:batch"])
+def test_travel_cursor_parser_leaves_other_cursor_types_unchanged(cursor: str | None) -> None:
+    assert travel_batch_cursor_record_identifier(cursor) is None
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        "travel-batch:",
+        "travel-batch:invalid whitespace",
+        "travel-batch:\ninvalid",
+        "travel-batch:invalid\x7f",
+        "travel-batch:" + "a" * 513,
+    ],
+)
+def test_malformed_travel_batch_references_raise_domain_errors(cursor: str) -> None:
+    with pytest.raises(ReviewInputError, match="travel continuation reference is malformed"):
+        _ = travel_batch_cursor_record_identifier(cursor)
 
 
 @pytest.mark.parametrize("cursor", [None, "legacy-base64-cursor", "continuation"])

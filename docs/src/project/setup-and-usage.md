@@ -221,7 +221,7 @@ download or rebuild data. Run `carl travel status` for readiness, age and correc
 actions; `carl travel verify` also checks file hashes and GeoNames SQLite integrity.
 Use `carl travel setup geonames` for the full US locality/alias/ZIP database, and
 `carl travel setup osrm` for a buffered US road map around the coordinates in your
-private `travel.origin` config. Both run in the foreground without a queue worker.
+private `travel.origin` config. These commands queue work and wait for the separate worker.
 OSRM preparation requires the separate `osmium-tool` package (`osmium` on PATH);
 the OSRM tools and car profile come from the pinned Python dependency. The measured
 250-mile build took about 30 minutes, 23 GiB peak RAM and 8.84 GiB installed space.
@@ -244,11 +244,11 @@ MCP equivalents are `get_travel_data_status`, `list_travel_datasets`,
 stable request IDs and return durable work IDs promptly; a running Carl worker is
 required. Poll `get_work_status` and `get_travel_data_status` for outcome/current
 build stage; ordinary work cancellation also stops a build. Builds are serialized
-across providers and foreground CLI commands with a process-shared lock. MCP does
-not start a worker. Full verification and activation hash entire datasets; use the
-CLI for large maps when a client's MCP timeout would be restrictive.
-If a foreground build owns the lock, queued setup waits for a minute before
-checking again. Failed OSRM builds retain the failing stage's last 64 KiB in a
+across providers with a process-shared file lock. MCP does not start a worker.
+Full verification and activation also queue exact installed-dataset intents and wait for the
+worker's result. Plain status remains a cheap read. These requests remain queued if no worker
+is running; the client reports that a worker must be started. Use the CLI for large maps when
+a client's MCP timeout would be restrictive. Failed OSRM builds retain the failing stage's last 64 KiB in a
 private `build-reports` log; status reports the stage, reason and log filename.
 
 For composed/workspace listing filters, use `filters.travel` with
@@ -257,6 +257,15 @@ For composed/workspace listing filters, use `filters.travel` with
 limits in `travel`. Estimates and filters apply before listing pagination, with
 cursors bound to the origin. Set `include_travel=false` to skip estimates when
 no travel filter is active. Estimates do not invalidate completed reviews.
+Listing reads use retained route estimates and do not queue missing routes. Strict composed-listing
+scans and review batches report missing/unavailable counts and a refresh hint. Direct composed scans
+default to 20 suggested route-refresh IDs, configurable up to 100; review batches return up to their
+requested `page_size`, at most 100 IDs.
+Workspace refreshes automatically queue route jobs after listing details and descriptions settle.
+These jobs run asynchronously and appear in workspace work status; refresh completion does not
+mean all routes have finished. Non-workspace search refreshes do not queue routes automatically.
+After their route jobs complete, start a fresh scan without an old cursor and use a new review
+acquisition request ID; existing cursors and replayed requests retain their original snapshot.
 Automatic search-pipeline selection and explicit analysis selection remain
 unchanged; they do not apply these travel filters.
 
@@ -271,11 +280,22 @@ Poll `get_work_status` for `estimate_record_identifier`, then read it with
 `get_listing_route_estimate`. Replaying a request ID returns the same work even
 after completion; use a new ID for a new measurement. Composed listing reads
 select the newest retained record matching the current origin and location.
+
+For review of listings held by your own active claim, supply `claim_token` or
+`claim_owner_identifier` (or both). Other active claims remain protected.
+`record_listing_reviews` accepts the aggregate-only projection revision from compact claimed
+batch pages and resolves its component hashes against the immutable source batch.
+An empty acquired batch can still have `has_more=true`: continue with its workspace cursor and
+inspect `scan_stop_reason` rather than treating a scan limit as an exhausted workspace.
+`create_review_workset` returns a compact ID/version/member-count receipt by default; pass
+`compact=false` for the full membership response, or retrieve the stored workset separately.
 An unavailable measurement remains explicit rather than reviving an older
 successful result. Changed origin or location inputs cannot select the old record.
-Expired results fall back to the normal routing service; their immutable records
-remain available by ID. Successful estimates use the configured cache lifetime;
-unavailable results expire after 60 seconds. These retained estimates are
+Expired estimates are treated as missing by listing reads until route work publishes
+a current result; their immutable records remain available by ID. Successful estimates
+use the configured cache lifetime, seven days by default. Transient unavailable results
+expire after 60 seconds; outside-coverage results stay settled for unchanged origin,
+destination and dataset identities. These retained estimates are
 independent of completed review revisions.
 
 Store each product's separate password through a non-echoing prompt:
@@ -314,8 +334,18 @@ uv run --locked carl monitor --work
 | `carl mcp` | No | Queue mutations and read retained evidence over stdio |
 
 Do not use `monitor --once --work` as a persistent worker: it exits after its
-first snapshot. Additional worker processes increase the per-process worker
-pool, although database-enforced constraints remain shared.
+first snapshot. Exactly one execution worker may own a database; a second worker fails
+with an ownership error. Any number of MCP clients and read-only monitors can use that database.
+The worker still runs multiple HTTP, CPU and analysis phases concurrently. CPU
+resource admission is currently disabled in the logical worker; HTTP, analysis,
+resident-memory and overall callback limits still apply.
+
+Logical work ownership has no time expiry. If the worker exits, a replacement worker acquires
+the database's OS ownership lock and resumes retained checkpoints under a new execution epoch.
+MCP and monitors without `--work` do not run recovery or process the queue. A surviving physical
+child may retain the lock after its parent exits, preventing unsafe takeover. Activity reports
+`execution_owner_active`, `execution_recovery_required`, and a restart hint independently of
+the process list; stale scheduler observations are marked incomplete.
 
 Configure the MCP client's executable as `uv` and its arguments as:
 
@@ -406,6 +436,11 @@ appear in the private rotating `mcp-errors.jsonl` reported by `locations` (5 MiB
 three backups). Redaction is best-effort: do not publish logs without checking for
 unlabeled secrets. Inspect retained evidence before spending on another attempt.
 
+Unhandled worker startup, execution, and cleanup exceptions are also retained in private,
+rotating `worker-errors.jsonl`, with the database path, worker ID, and redacted exception chain.
+`carl locations` reports its path. Normal cancellation and Ctrl+C are not errors. A process
+killed by the OS cannot write its own final diagnostic.
+
 - `retry_workspace_search_track`: retry a failed initial track without creating
   another watch. It does not bypass the closed-search restriction.
 - `retry_item_failures`: bounded recovery of a settled refresh's transient
@@ -416,6 +451,8 @@ unlabeled secrets. Inspect retained evidence before spending on another attempt.
   configuration/authentication errors first.
 - `retry_refresh_finalization`: after fixing a handler/programming failure,
   resume an exact terminal Facebook/eBay refresh from a safe retained checkpoint.
+  This includes interrupted `queueing_routes` intake; retained route offsets and
+  child requests are reused without repeating search.
   It does not rerun search or reset terminal/completed child jobs; unsafe recovery
   is rejected. This recovery is MCP-only, not a general automatic retry.
   A refresh reporting `refresh_image_reuse_evidence_unavailable` can also resume
@@ -426,6 +463,14 @@ Wait for each resumed refresh to settle before another recovery call. A refresh
 losing at least half its selected item pages is a failure; smaller losses remain
 partial completion. Check outcomes and failure summaries rather than state alone.
 
+If a Facebook parallel search loses a lane after receiving useful pages, it
+publishes a partial search run with `partial_failure`, `partial_search_results`
+warnings and explicit coverage. A refresh can process those retained listings;
+it does not infer that older listings missing from that partial search are absent.
+A search failure with no finalized search-run record requires a fresh refresh,
+not finalization recovery. A saturated price partition means Facebook advertised
+another page; pagination remains disabled and that bucket has incomplete coverage.
+
 ## Cancel queued or running work
 
 Use the MCP tool `cancel_work(work_identifier, reason)` for one exact root and
@@ -435,8 +480,8 @@ call `cancel_all_work(reason, confirm=true)`. An exact terminal root is a no-op.
 Set `include_descendants=false` on `cancel_work` to cancel only that item.
 
 Queued work becomes `cancelled` immediately, even with no worker running.
-Running work shows `cancelling` until its next operation or lease renewal stops
-the attempt cooperatively. Completed evidence and checkpoints remain available.
+Running work shows `cancelling` until the worker observes the request and drains its actual
+thread, transport or child process. Completed evidence and checkpoints remain available.
 Cancellation is separate from failure in work, activity and workspace status;
 cancelled jobs do not appear in the workspace's failed list. A parent depending
 on a cancelled child also cancels; this can include another parent sharing that
@@ -457,6 +502,11 @@ MCP clients. If the client caches tool definitions, reload them or start a new a
 session after reconnecting. Compare server capability versions. Worker startup
 updates immutable constraint policy and reconciles unfinished activities whose
 owning operations already ended. Historical evidence and events remain retained.
+Schemas 27 and 28 add indexed refresh-child, pending-image-extraction, and network-summary
+lookups. Their migrations preserve existing jobs, execution checkpoints, and paid-request
+authorizations. Refresh image
+intake runs in batches of 32 rendition groups; route intake prepares only location evidence
+instead of composing full review projections.
 The image-reuse schema upgrade builds indexed lookup keys from retained saved-image
 metadata once, inside the migration transaction. All writers must run the upgraded
 code so each new image publication also maintains these derived keys. Saved-image

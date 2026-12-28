@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
+from carl import facebook_refresh_workers
 from carl._tests.test_facebook_search_workers import (
     _async_provenance,
     _FakeSession,
@@ -25,13 +26,14 @@ from carl._tests.test_facebook_search_workers import (
     _session_bootstrap,
     _Stream,
 )
+from carl._tests.test_stage_storage import _enqueue
 from carl.core.composed_projection import (
     ComposedListingFilters,
     GetComposedListingRequest,
     ListComposedSearchRequest,
     ListingStatus,
 )
-from carl.core.facebook_refresh import RefreshSearchPayload
+from carl.core.facebook_refresh import REFRESH_SEARCH_WORK_KIND, RefreshSearchPayload
 from carl.core.facebook_search import (
     CursorSearchTraversalStrategy,
     OverlappingPricePartitionSearchTraversalStrategy,
@@ -336,6 +338,7 @@ class _Harness:
     async def parent(self, database: Database, work_identifier: str) -> WorkOutcome:
         child = await database.work(work_identifier)
         payload = CollectSearchPayload.model_validate_json(json.dumps(child["payload"]))
+        await _enqueue(database, "refresh-parent", kind=REFRESH_SEARCH_WORK_KIND)
         return await _search_phase(
             RefreshSearchPayload(
                 base_search_run_record_identifier="source-search-run",
@@ -641,8 +644,9 @@ async def test_missing_partition_protocol_remains_terminal_without_retry(tmp_pat
 
 @pytest.mark.anyio
 async def test_refresh_parent_watches_immediately_eligible_challenged_search(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(facebook_refresh_workers, "brave_navigation_headers", lambda: ())
     harness = _Harness(tmp_path / "carl.sqlite3", _PartitionSessionFactory(challenges=1))
     async with Database.managed(harness.path, initialize=True) as database:
         _, work_identifier = await harness.create(database)

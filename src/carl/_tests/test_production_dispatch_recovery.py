@@ -1,6 +1,6 @@
 """The real worker runtime preserves paid checkpoints and fences cancelled executors."""
 
-# Exercise committed checkpoints, resource ownership and heartbeat revocation offline.
+# Exercise committed checkpoints, local resources and explicit cancellation offline.
 # pyright: reportPrivateUsage=false
 
 import hashlib
@@ -9,26 +9,31 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from time import time_ns
 from typing import final, override
+from uuid import uuid4
 
 import anyio
 import pytest
 
 from carl import work_runtime
 from carl._tests.test_facebook_images import _png, _provenance, _reference
-from carl._tests.test_facebook_stateless_stages import _Capture, _registry, _seed, _Sessions
+from carl._tests.test_facebook_stateless_stages import _Capture, _Sessions, _store
+from carl.core.executions import ExecutionCancelled, LogicalExecution
+from carl.core.facebook_images import CollectImagePayload, GalleryImageReference, collect_image_work
 from carl.core.http import RequestPlan
 from carl.core.models import CodeProvenance, JsonValue, NamedOutput, RecordDraft
-from carl.core.resources import ResourceRequest
-from carl.core.stages import StageAttemptContext, StageDefinition, StageLease
-from carl.core.work import WorkCancellationRequestedError
+from carl.core.stages import StageAttemptContext, StageDefinition
+from carl.core.work import WorkDefinition, WorkRequester
 from carl.ebay_item_workers import EbayItemWorkerDependencies
 from carl.facebook_stateless_stages import FacebookStatelessStageDependencies
 from carl.io.httpx import Acquisition, IdentifierFactory
+from carl.io.logical_execution_storage import LogicalExecutionStorage
+from carl.io.logical_phase import current_logical_phase
+from carl.io.logical_runner import LogicalRunner
+from carl.io.logical_runtime import LogicalRuntime
 from carl.io.paths import CarlDirectories
-from carl.io.sqlite import Database, LeaseLostError
+from carl.io.sqlite import Database
 from carl.io.stage_publication import StageHandlerResult
 from carl.io.stage_workers import StageHandler, StageHandlerRegistry
-from carl.io.stages import StageManager, stage_manager
 from carl.stateless_stages import build_stateless_stage_registry
 
 pytestmark = pytest.mark.anyio
@@ -55,7 +60,7 @@ def _install(
     root: Path,
     sessions: _Sessions,
     transform: Callable[[StageHandlerRegistry], StageHandlerRegistry] | None = None,
-) -> None:
+) -> list[LogicalRuntime]:
     original = build_stateless_stage_registry
 
     def build(
@@ -67,13 +72,60 @@ def _install(
     async def provenance(_root: Path) -> CodeProvenance:
         return _provenance()
 
-    def fast_manager(database: Database) -> StageManager:
-        return replace(stage_manager(database), renewal_interval_ns=20_000_000)
+    runtimes: list[LogicalRuntime] = []
+    reconcile = LogicalRuntime._reconcile
+
+    async def observe(runtime: LogicalRuntime) -> None:
+        if not runtimes or runtimes[-1] is not runtime:
+            runtimes.append(runtime)
+        await reconcile(runtime)
 
     monkeypatch.setattr(work_runtime, "build_stateless_stage_registry", build)
     monkeypatch.setattr(work_runtime, "user_directories", lambda: _directories(root))
     monkeypatch.setattr(work_runtime, "collect_code_provenance_async", provenance)
-    monkeypatch.setattr(work_runtime, "stage_manager", fast_manager)
+    monkeypatch.setattr(LogicalRuntime, "_reconcile", observe)
+    return runtimes
+
+
+async def _request(
+    database: Database, *, reference: GalleryImageReference | None = None
+) -> WorkDefinition:
+    reference = _reference() if reference is None else reference
+    identifier = str(uuid4())
+    await _store(
+        database,
+        (
+            RecordDraft(
+                identifier=identifier,
+                kind=("carl", "facebook", "gallery_image_reference"),
+                schema_version=1,
+                value=reference.model_dump(mode="json"),
+            ),
+        ),
+    )
+    work = collect_image_work(
+        identifier=str(uuid4()),
+        payload=CollectImagePayload(
+            reference_record_identifier=identifier,
+            reference=reference,
+            request_plan=RequestPlan(
+                url=reference.original_url,
+                follow_redirects=False,
+                compression=("identity",),
+                routing=("proton", "fixture", "images"),
+            ),
+        ),
+        not_before_utc_ns=0,
+    )
+    _ = await database.enqueue_work(
+        work,
+        WorkRequester(
+            request_identifier=str(uuid4()), kind=("test",), identifier=work.identifier, context={}
+        ),
+        event_identifier=str(uuid4()),
+        enqueued_at_utc_ns=time_ns(),
+    )
+    return work
 
 
 async def _terminal(database: Database, identifier: str) -> dict[str, JsonValue]:
@@ -97,17 +149,15 @@ async def _held(database: Database, name: str) -> int:
     return int(str(rows[0][0]))
 
 
-async def _pending_publish(database: Database, initial: StageDefinition) -> StageDefinition:
+async def _pending_publish(database: Database, initial: WorkDefinition) -> StageDefinition:
+    storage = LogicalExecutionStorage(database._connections)
     with anyio.fail_after(10):
         while True:
-            stage = await database.active_stage_for_work(
-                initial.work_item_identifier, initial.operation_identifier
-            )
-            # Checkpoint visibility precedes the physical guard's cleanup.
-            # This assertion phase observes both the saved continuation and
-            # the completed HTTP teardown before checking its idle resources.
-            if stage is not None and stage.kind == _PUBLISH and await _held(database, "http") == 0:
-                return stage
+            snapshot = await storage.load(initial.identifier)
+            if snapshot is not None and snapshot.resume_descriptor is not None:
+                stage = LogicalRunner.resume_stage(snapshot)
+                if stage.kind == _PUBLISH:
+                    return stage
             await anyio.sleep(0.01)
 
 
@@ -131,69 +181,53 @@ async def test_runtime_stop_database_restart_preserves_paid_checkpoint_without_e
     path = tmp_path / "carl.sqlite3"
     capture = _GatedCapture()
     sessions = _Sessions(capture)
-    _install(monkeypatch, tmp_path, sessions)
+    runtimes = _install(monkeypatch, tmp_path, sessions)
     async with Database.managed(
         path, initialize=True, resource_capacities={"cpu": 1, "http": 1}
     ) as database:
-        initial, _ = await _seed(
-            database, _registry(database, tmp_path, capture, sessions=sessions)
-        )
-        manager = stage_manager(database)
-        held, release, released = anyio.Event(), anyio.Event(), anyio.Event()
-
-        async def reserve_cpu() -> None:
-            async with manager.resources.admit(ResourceRequest(name="cpu")):
-                held.set()
-                await release.wait()
-            released.set()
-
-        async with anyio.create_task_group() as holders:
-            try:
-                async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
-                    with anyio.fail_after(10):
-                        await capture.entered.wait()
-                        _ = holders.start_soon(reserve_cpu)
-                        await held.wait()
-                    capture.release.set()
-                    publish = await _pending_publish(database, initial)
-                    assert capture.captures == 1 and capture.acquires == 0
-                    assert len(sessions.sessions) == 1 and sessions.sessions[0].closed
-                    assert await _held(database, "http") == 0
-                    assert await _held(database, "cpu") == 1  # Only the external holder.
-                    async with database._connections.reader() as connection:
-                        assert await (
-                            await connection.execute(
-                                "SELECT count(*) FROM work_stages WHERE state='running'"
-                            )
-                        ).fetchall() == [(0,)]
-                        assert await (
-                            await connection.execute("SELECT count(*) FROM content")
-                        ).fetchall() == [(0,)]
-                    checkpoint = publish.payload["checkpoint_identifier"]
-                    kind, version, value = await database.get_record(checkpoint)
-                    assert kind == ("carl", "http", "stage_acquisition") and version == 1
-                    assert value["body_identifiers"]
-                    metadata, body = await database.get_artifact(value["body_identifiers"][0])
-                    assert body and metadata["storage"]["backend"] == "filesystem"
-                # Shutdown joins execution tasks without consuming this waiting
-                # stage or requiring its saturated CPU permit to become free.
-                assert (await database.work(initial.work_item_identifier))["attempt"] == 1
-                assert await _held(database, "http") == 0
-                assert (await database.stage(publish.identifier)) == publish
-            finally:
-                release.set()
-            with anyio.fail_after(5):
-                await released.wait()
+        initial = await _request(database)
+        runtime: LogicalRuntime | None = None
+        try:
+            async with work_runtime.managed_worker_pool(database, tmp_path):
+                with anyio.fail_after(10):
+                    await capture.entered.wait()
+                runtime = runtimes[-1]
+                runtime.phase_available = lambda definition: definition.kind != _PUBLISH
+                capture.release.set()
+                publish = await _pending_publish(database, initial)
+                assert capture.captures == 1 and capture.acquires == 0
+                assert len(sessions.sessions) == 1 and sessions.sessions[0].closed
+                assert runtime.scheduler.occupied == {}
+                assert await _held(database, "http") == await _held(database, "cpu") == 0
+                async with database._connections.reader() as connection:
+                    assert await (
+                        await connection.execute("SELECT count(*) FROM work_stages")
+                    ).fetchall() == [(0,)]
+                    assert await (
+                        await connection.execute("SELECT count(*) FROM content")
+                    ).fetchall() == [(0,)]
+                checkpoint = publish.payload["checkpoint_identifier"]
+                kind, version, value = await database.get_record(checkpoint)
+                assert kind == ("carl", "http", "stage_acquisition") and version == 1
+                assert value["body_identifiers"]
+                metadata, body = await database.get_artifact(value["body_identifiers"][0])
+                assert body and metadata["storage"]["backend"] == "filesystem"
+            assert (await database.work(initial.identifier))["attempt"] == 1
+            assert await _pending_publish(database, initial) == publish
+        finally:
+            capture.release.set()
+        assert runtime is not None and runtime.scheduler.occupied == {}
     async with Database.managed(path, resource_capacities={"cpu": 1, "http": 1}) as database:
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
-            work = await _terminal(database, initial.work_item_identifier)
+        async with work_runtime.managed_worker_pool(database, tmp_path):
+            work = await _terminal(database, initial.identifier)
             assert work["state"] == "completed"
             assert work["attempt"] == 1
             assert work["result"]["sha256"] == hashlib.sha256(_png()).hexdigest()
-            assert (await database.operation(initial.operation_identifier))["state"] == "completed"
+            assert (await database.operation(publish.operation_identifier))["state"] == "completed"
             assert capture.captures == 1 and capture.acquires == 0
             assert len(sessions.sessions) == 1
         assert await _held(database, "cpu") == await _held(database, "http") == 0
+        assert runtimes[-1].scheduler.occupied == {}
 
 
 @dataclass
@@ -217,37 +251,37 @@ async def test_handler_exception_group_is_terminal_and_runtime_processes_next_pa
     capture = _Capture()
     sessions = _Sessions(capture)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
-        registry = _registry(database, tmp_path, capture, sessions=sessions)
-        failed, _ = await _seed(database, registry)
+        failed = await _request(database)
         reference = _reference(listing_id="456", observation="different-observation").model_copy(
             update={
                 "photo_id": "other",
                 "original_url": _reference().original_url + "&fixture=other",
             }
         )
-        following, _ = await _seed(database, registry, reference=reference)
+        following = await _request(database, reference=reference)
 
         def transform(value: StageHandlerRegistry) -> StageHandlerRegistry:
             return StageHandlerRegistry(
                 value.adapters,
                 tuple(
                     _FailingHandler(
-                        handler.kind, handler.schema_version, handler, failed.work_item_identifier
+                        handler.kind, handler.schema_version, handler, failed.identifier
                     )
                     for handler in value.handlers
                 ),
             )
 
-        _install(monkeypatch, tmp_path, sessions, transform)
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
-            bad = await _terminal(database, failed.work_item_identifier)
-            good = await _terminal(database, following.work_item_identifier)
+        runtimes = _install(monkeypatch, tmp_path, sessions, transform)
+        async with work_runtime.managed_worker_pool(database, tmp_path):
+            bad = await _terminal(database, failed.identifier)
+            good = await _terminal(database, following.identifier)
             assert bad["state"] == "terminal_failure"
             assert bad["error"]["kind"] == "unhandled_handler_error"
             assert bad["error"]["type"] == "ExceptionGroup"
             assert good["state"] == "completed"
             assert capture.captures == 1
         assert all(session.closed for session in sessions.sessions)
+        assert runtimes[-1].scheduler.occupied == {}
         assert await _held(database, "cpu") == await _held(database, "http") == 0
 
 
@@ -258,27 +292,30 @@ class _RevokedCapture(_Capture):
         self.database, self.url = database, url
         self.entered, self.cleaned, self.rejected = anyio.Event(), anyio.Event(), anyio.Event()
         self.calls: list[str] = []
-        self.lease: StageLease | None = None
+        self.execution: LogicalExecution | None = None
 
     @override
     async def capture(self, plan: RequestPlan, new_identifier: IdentifierFactory) -> Acquisition:
         self.calls.append(plan.url)
         if plan.url != self.url:
             return await super().capture(plan, new_identifier)
+        phase = current_logical_phase()
+        assert phase is not None
+        self.execution = phase.runner.execution
         self.entered.set()
         try:
             await anyio.sleep_forever()
         finally:
             with anyio.CancelScope(shield=True):
-                lease = self.lease
-                assert lease is not None
-                with pytest.raises((LeaseLostError, WorkCancellationRequestedError)):
-                    await self.database.publish_leased_operation_checkpoint(
-                        work_item_identifier=lease.definition.work_item_identifier,
-                        lease_token=lease.token,
-                        worker_identifier=lease.work_lease.worker_identifier,
-                        utc_now_ns=time_ns,
-                        operation_id=lease.definition.operation_identifier,
+                execution = self.execution
+                assert execution is not None
+                with pytest.raises(ExecutionCancelled):
+                    _ = await LogicalExecutionStorage(self.database._connections).checkpoint(
+                        execution,
+                        command_identifier=str(uuid4()),
+                        result={"stale": True},
+                        resume_descriptor=None,
+                        now_utc_ns=time_ns(),
                         records=(
                             RecordDraft(
                                 identifier="stale-publication",
@@ -291,14 +328,13 @@ class _RevokedCapture(_Capture):
                         outputs=(
                             NamedOutput(name=("stale",), object_identifier="stale-publication"),
                         ),
-                        checkpoint_result={"stale": True},
                     )
                 self.rejected.set()
                 self.cleaned.set()
         raise AssertionError("Revoked capture was allowed to finish")
 
 
-async def test_heartbeat_revocation_cancels_capture_fences_publication_and_keeps_runtime_alive(
+async def test_explicit_cancellation_drains_capture_fences_publication_and_keeps_runtime_alive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with Database.managed(
@@ -307,11 +343,9 @@ async def test_heartbeat_revocation_cancels_capture_fences_publication_and_keeps
         reference = _reference()
         capture = _RevokedCapture(database, reference.original_url)
         sessions = _Sessions(capture)
-        registry = _registry(database, tmp_path, capture, sessions=sessions)
-        cancelled, _ = await _seed(database, registry, reference=reference)
-        following, _ = await _seed(
+        cancelled = await _request(database, reference=reference)
+        following = await _request(
             database,
-            registry,
             reference=_reference(listing_id="987", observation="after-revocation").model_copy(
                 update={
                     "photo_id": "after",
@@ -319,40 +353,19 @@ async def test_heartbeat_revocation_cancels_capture_fences_publication_and_keeps
                 }
             ),
         )
-        renew = database.renew_stage
-        revoked = anyio.Event()
-
-        async def revoke_once(
-            lease: StageLease, *, now_utc_ns: int, lease_duration_ns: int
-        ) -> StageLease | None:
-            if (
-                lease.definition.work_item_identifier == cancelled.work_item_identifier
-                and capture.entered.is_set()
-                and not revoked.is_set()
-            ):
-                capture.lease = lease
-                _ = await database.cancel_work(
-                    cancelled.work_item_identifier,
-                    reason="offline heartbeat revocation",
-                    caller="test",
-                    requested_at_utc_ns=now_utc_ns,
-                )
-                revoked.set()
-                assert (
-                    await renew(lease, now_utc_ns=now_utc_ns, lease_duration_ns=lease_duration_ns)
-                    is None
-                )
-                return None
-            return await renew(lease, now_utc_ns=now_utc_ns, lease_duration_ns=lease_duration_ns)
-
-        monkeypatch.setattr(database, "renew_stage", revoke_once)
-        _install(monkeypatch, tmp_path, sessions)
-        async with work_runtime.managed_worker_pool(database, tmp_path, worker_count=1):
+        runtimes = _install(monkeypatch, tmp_path, sessions)
+        async with work_runtime.managed_worker_pool(database, tmp_path):
             with anyio.fail_after(10):
-                await revoked.wait()
+                await capture.entered.wait()
+                _ = await database.cancel_work(
+                    cancelled.identifier,
+                    reason="offline explicit cancellation",
+                    caller="test",
+                    requested_at_utc_ns=time_ns(),
+                )
                 await capture.cleaned.wait()
-            bad = await _terminal(database, cancelled.work_item_identifier)
-            good = await _terminal(database, following.work_item_identifier)
+            bad = await _terminal(database, cancelled.identifier)
+            good = await _terminal(database, following.identifier)
             assert bad["state"] == "cancelled"
             assert good["state"] == "completed"
             assert capture.rejected.is_set()
@@ -361,4 +374,5 @@ async def test_heartbeat_revocation_cancels_capture_fences_publication_and_keeps
             with pytest.raises(KeyError):
                 _ = await database.get_record("stale-publication")
         assert all(session.closed for session in sessions.sessions)
+        assert runtimes[-1].scheduler.occupied == {}
         assert await _held(database, "cpu") == await _held(database, "http") == 0

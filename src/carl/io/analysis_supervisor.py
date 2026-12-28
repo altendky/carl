@@ -12,9 +12,10 @@ from contextlib import suppress
 
 
 def main() -> int:
-    descriptor = int(sys.argv[1])
+    descriptors = tuple(int(value) for value in sys.argv[1].split(","))
     timeout = int(sys.argv[2])
-    os.fstat(descriptor)  # Fail closed if admission ownership was not inherited.
+    for descriptor in descriptors:
+        os.fstat(descriptor)  # Fail closed if ownership was not inherited.
     child: subprocess.Popen[bytes] | None = None
     stopping = False
 
@@ -33,7 +34,7 @@ def main() -> int:
             sys.argv[3:],
             stdin=subprocess.DEVNULL,
             start_new_session=True,
-            pass_fds=(descriptor,),
+            pass_fds=descriptors,
         )
         if stopping:
             terminate(signal.SIGTERM, None)
@@ -48,7 +49,8 @@ def main() -> int:
             terminate(signal.SIGTERM, None)
             child.wait()
         # No LOCK_UN: the parent may still be unwinding and recording completion.
-        os.close(descriptor)
+        for descriptor in descriptors:
+            os.close(descriptor)
 
 
 if __name__ == "__main__":
