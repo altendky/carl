@@ -1,5 +1,8 @@
 """Restart-safe eBay implementation of the shared search refresh workflow."""
 
+# Route planning imports ReviewApplication lazily; review imports our progress reader.
+# pyright: reportImportCycles=false
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from time import time_ns
@@ -40,6 +43,7 @@ from carl.io.image_reuse import image_artifact_available
 from carl.io.sqlite import Database
 from carl.io.worker import TypedWorkHandler, WorkHandlerRegistry
 from carl.marketplace_listing import ebay_observations
+from carl.refresh_route_workers import queue_workspace_refresh_routes
 
 _WAIT_NS = 5_000_000_000
 _ITEM_REQUESTER = ("carl", "ebay", "search_refresh", "item")
@@ -112,31 +116,37 @@ async def _enqueue(
     stage: str,
     requester_identifier: str,
 ) -> str:
-    enqueued = await dependencies.database.enqueue_work(
-        definition,
-        WorkRequester(
-            parent_work_identifier=context.work_item_identifier,
-            request_identifier=dependencies.new_identifier(),
-            kind=("carl", "ebay", "search_refresh", stage),
-            identifier=requester_identifier,
-            context={"search_refresh_work_identifier": context.work_item_identifier},
-        ),
-        event_identifier=dependencies.new_identifier(),
-        enqueued_at_utc_ns=dependencies.utc_now_ns(),
+    requester = WorkRequester(
+        parent_work_identifier=context.work_item_identifier,
+        request_identifier=dependencies.new_identifier(),
+        kind=("carl", "ebay", "search_refresh", stage),
+        identifier=requester_identifier,
+        context={"search_refresh_work_identifier": context.work_item_identifier},
     )
-    if stage != "search":
-        await dependencies.database.attach_work_request(
-            enqueued.work_item_identifier,
-            WorkRequester(
-                parent_work_identifier=context.work_item_identifier,
-                request_identifier=dependencies.new_identifier(),
-                kind=("carl", "ebay", "search_refresh", stage),
-                identifier=context.work_item_identifier,
-                context={"search_refresh_work_identifier": context.work_item_identifier},
+    event_identifier = dependencies.new_identifier()
+    additional_requests = (
+        ()
+        if stage == "search"
+        else (
+            (
+                WorkRequester(
+                    parent_work_identifier=context.work_item_identifier,
+                    request_identifier=dependencies.new_identifier(),
+                    kind=("carl", "ebay", "search_refresh", stage),
+                    identifier=context.work_item_identifier,
+                    context={"search_refresh_work_identifier": context.work_item_identifier},
+                ),
+                dependencies.new_identifier(),
             ),
-            event_identifier=dependencies.new_identifier(),
-            requested_at_utc_ns=dependencies.utc_now_ns(),
         )
+    )
+    enqueued = await dependencies.database.enqueue_work_with_requests(
+        definition,
+        requester,
+        event_identifier=event_identifier,
+        enqueued_at_utc_ns=dependencies.utc_now_ns(),
+        additional_requests=additional_requests,
+    )
     return enqueued.work_item_identifier
 
 
@@ -963,7 +973,27 @@ def build_ebay_refresh_worker_registry(
             return await _search_phase(payload, context, dependencies)
         if stage in {"search_complete", "collecting_items", "extracting_items"}:
             return await _item_phase(payload, checkpoint, context, dependencies)
-        if stage in {"items_complete", "collecting_images"}:
+        if stage in {"items_complete", "queueing_routes", "collecting_images"}:
+            if (
+                payload.workspace_record_identifier is not None
+                and stage in {"items_complete", "queueing_routes"}
+                and checkpoint.get("route_refresh_queue_complete") is not True
+            ):
+                refreshed_identifier = checkpoint.get("refreshed_search_run_record_identifier")
+                if not isinstance(refreshed_identifier, str):
+                    raise ValueError("Missing refreshed eBay search run for route followup")
+                listings = await _listing_identifiers(dependencies.database, refreshed_identifier)
+                return await queue_workspace_refresh_routes(
+                    database=dependencies.database,
+                    workspace_identifier=payload.workspace_record_identifier,
+                    refreshed_search_run_identifier=refreshed_identifier,
+                    listing_identifiers=tuple(f"ebay:{item}" for item in listings),
+                    maximum_items=payload.maximum_items,
+                    checkpoint=checkpoint,
+                    context=context,
+                    new_identifier=dependencies.new_identifier,
+                    utc_now_ns=dependencies.utc_now_ns,
+                )
             return await _image_phase(payload, checkpoint, context, dependencies)
         return TerminalFailureWork(
             error={"kind": "invalid_search_refresh_checkpoint"},

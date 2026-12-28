@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 # Fixture providers are offline; inspect only retained ownership/count metadata.
 # pyright: reportPrivateUsage=false
 from dataclasses import replace
@@ -23,7 +25,11 @@ from carl._tests.test_worker import _provenance
 from carl.core.configuration import EbayItemConfiguration, EbaySearchConfiguration
 from carl.core.ebay import CollectEbaySearchPayload, EbaySearchRequest, collect_ebay_search_work
 from carl.core.facebook_search import OverlappingPricePartitionSearchTraversalStrategy
-from carl.core.facebook_work import collect_search_work
+from carl.core.facebook_work import (
+    COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+    SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+    collect_search_work,
+)
 from carl.core.models import Header, JsonValue
 from carl.core.stages import StageAttemptContext, StageDefinition, StageWaitKind, WaitWork
 from carl.core.work import WorkCapability, WorkDefinition, WorkRequester
@@ -147,9 +153,10 @@ async def _charges(database: Database, identifier: str) -> list[tuple[str, int, 
     async with database._connections.reader() as connection:
         rows = await (
             await connection.execute(
-                """SELECT c.request_identity_json,c.ordinal,c.maximum_attempts FROM resident_request_charges c
-            JOIN work_operations o ON o.operation_id=c.operation_id WHERE o.work_item_id=?
-            ORDER BY c.request_identity_json,c.ordinal""",
+                """SELECT json_extract(c.budget_identifier,'$[1]'),c.ordinal,b.maximum_attempts
+            FROM logical_request_authorizations c
+            JOIN logical_request_budgets b USING(work_item_id,budget_identifier)
+            WHERE c.work_item_id=? ORDER BY c.budget_identifier,c.ordinal""",
                 (identifier,),
             )
         ).fetchall()
@@ -209,9 +216,13 @@ async def test_same_session_retries_ignore_nonzero_holdoff_without_tightening_co
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "version", (SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION, COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION)
+)
 async def test_facebook_challenge_retries_are_immediate_and_still_exhaust_five_attempts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    version: int,
 ) -> None:
     now = time_ns()
     sessions = FacebookSessions(challenges=5)
@@ -231,7 +242,9 @@ async def test_facebook_challenge_retries_are_immediate_and_still_exhaust_five_a
             ),
         }
     )
-    definition = collect_search_work(identifier="facebook", payload=payload, not_before_utc_ns=0)
+    definition = collect_search_work(
+        identifier="facebook", payload=payload, not_before_utc_ns=0
+    ).model_copy(update={"payload_schema_version": version})
     async with Database.managed(
         tmp_path / "carl.sqlite3", initialize=True, resource_capacities={"http": 1, "cpu": 1}
     ) as database:
@@ -243,14 +256,46 @@ async def test_facebook_challenge_retries_are_immediate_and_still_exhaust_five_a
             eligible_identifiers=(definition.identifier,),
         ):
             work = await _terminal(database, definition.identifier)
-        assert work["state"] == "terminal_failure" and work["attempt"] == 5
-        assert len(sessions.sessions) == 5 and all(session.closed for session in sessions.sessions)
-        assert [phase for _, phase, _ in sessions.requests] == [
-            "bootstrap",
-            "0",
-            "90",
-            *[phase for _ in range(4) for phase in ("bootstrap", "90")],
-        ]
+        if version == SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION:
+            assert work["state"] == "terminal_failure"
+            assert work["attempt"] == 5
+            assert len(sessions.sessions) == 5
+            assert [phase for _, phase, _ in sessions.requests] == [
+                "bootstrap",
+                "0",
+                "90",
+                *[phase for _ in range(4) for phase in ("bootstrap", "90")],
+            ]
+        else:
+            assert work["state"] == "completed"
+            assert work["attempt"] == 1
+            result = work["result"]
+            assert isinstance(result, dict)
+            assert result["state"] == "partial"
+            assert result["warnings"] == ["partial_search_results"]
+            failure = result["partial_failure"]
+            assert isinstance(failure, dict)
+            assert failure["kind"] == "parallel_search_lane_failed"
+            coverage = result["search_coverage"]
+            assert isinstance(coverage, dict)
+            assert coverage["complete"] is False
+            assert coverage["accepted_partition_ordinals"] == [1]
+            assert coverage["missing_partition_ordinals"] == [2]
+            identifiers = await database.requested_work_identifiers(
+                requester_kind=("carl", "facebook", "parallel_search", "lane"),
+                requester_identifier=definition.identifier,
+            )
+            children = await database.work_progress(identifiers)
+            assert sorted(child["state"] for child in children) == [
+                "completed",
+                "terminal_failure",
+            ]
+            assert sorted(child["attempt"] for child in children) == [1, 5]
+            assert len(sessions.sessions) == 6
+            assert Counter(phase for _, phase, _ in sessions.requests) == Counter(
+                {"bootstrap": 6, "0": 1, "90": 5}
+            )
+        assert all(session.closed for session in sessions.sessions)
         assert sessions.challenges == 0
         assert await database.resource_occupancy(stage_manager(database).resources.scope) == {}
 

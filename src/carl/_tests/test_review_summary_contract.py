@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from mcp import Client
-from pydantic import ValidationError
 
 from carl._tests.test_compact_review import _acquisition, _projection, _provenance
 from carl._tests.test_marketplace_listing import _publish
@@ -141,17 +140,19 @@ async def test_frozen_item_retains_component_revisions_for_recording_a_review(
         assert set(page.items[0].projection.projection_revision.model_dump()) == {
             "aggregate_sha256"
         }
-        with pytest.raises(ValidationError):
-            _ = ListingReviewInput.model_validate_json(
-                encode_json(
-                    {
-                        "listing_identifier": original.projection.listing_identifier,
-                        "projection_revision": page.items[
-                            0
-                        ].projection.projection_revision.model_dump(mode="json"),
-                    }
-                )
+        compact_review = ListingReviewInput.model_validate_json(
+            encode_json(
+                {
+                    "listing_identifier": original.projection.listing_identifier,
+                    "projection_revision": page.items[0].projection.projection_revision.model_dump(
+                        mode="json"
+                    ),
+                }
             )
+        )
+        assert compact_review.projection_revision.aggregate_sha256 == (
+            original.projection.projection_revision.aggregate_sha256
+        )
         request = GetReviewBatchItemRequest(
             batch_record_identifier=source.record_identifier,
             listing_identifier=original.projection.listing_identifier,

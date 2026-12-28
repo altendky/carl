@@ -20,6 +20,13 @@ def decode_json(value: str | bytes) -> JsonValue:
     return _JSON.validate_json(value)
 
 
+def snapshot_json(value: object) -> tuple[JsonValue, str]:
+    """Detach and validate JSON once, retaining its compact serialized form."""
+
+    validated = validate_json(value)
+    return validated, _JSON.dump_json(validated).decode("utf-8")
+
+
 def encode_json(value: object, *, indent: int | None = None) -> str:
     """Validate and encode a compact UTF-8 JSON value."""
 

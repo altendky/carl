@@ -5,12 +5,14 @@
 
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 import anyio
 import pytest
 
+from carl._tests.legacy_schema import remove_fair_schema
 from carl._tests.test_stage_storage import COMPONENT, DURATION, NOW, _definition, _enqueue
 from carl._tests.test_worker import _provenance
 from carl.core.ebay_items import (
@@ -702,7 +704,10 @@ async def test_v15_migration_preserves_stage_and_resource_ownership(tmp_path: Pa
         stage = _definition()
         await database.register_stage(stage, created_at_utc_ns=NOW)
         old_metadata = database._v15_metadata()
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection, connection:
+        # A v15 fixture cannot retain modern logical/fairness triggers referring
+        # to the resident tables which did not exist in that schema.
+        remove_fair_schema(connection)
         connection.execute("DROP TABLE resident_request_charges")
         connection.execute("DROP TABLE resident_events")
         connection.execute("DROP TABLE resident_sessions")

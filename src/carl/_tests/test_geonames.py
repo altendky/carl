@@ -276,15 +276,16 @@ async def test_lookup_has_no_http_client_or_database_writes(
 
 
 @pytest.mark.anyio
-async def test_same_state_duplicates_remain_ambiguous_and_corrupt_version_is_refused(
+async def test_same_state_duplicates_use_unique_postal_locality_and_corrupt_version_is_refused(
     tmp_path: Path,
 ) -> None:
     manifest = await build_geonames_dataset(
         tmp_path, transport=_transport(extra=_place(99, "Greencastle", "PA", 42))
     )
     geocoder = LocalGeonamesGeocoder(manifest.parent / "places.sqlite3")
-    with pytest.raises(GeonamesFailure, match=r"^geonames_location_ambiguous$"):
-        await geocoder.geocode("Greencastle, PA", "US")
+    assert await geocoder.geocode("Greencastle, PA", "US") == TravelCoordinate(
+        latitude=39.81, longitude=-77.7
+    )
     with sqlite3.connect(manifest.parent / "places.sqlite3") as connection:
         connection.execute("UPDATE metadata SET value = '999' WHERE key = 'schema_version'")
     with pytest.raises(GeonamesFailure, match=r"^geonames_invalid_dataset$"):

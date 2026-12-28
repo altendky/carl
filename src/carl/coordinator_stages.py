@@ -98,6 +98,7 @@ def _requires_cpu(work: WorkDefinition, result: JsonValue) -> bool:
     if work.kind == REFRESH_SEARCH_WORK_KIND:
         if stage in {
             "items_complete",
+            "queueing_routes",
             "extracting_resumed_images",
             "collecting_images",
             "extracting_images",
@@ -123,7 +124,7 @@ def _requires_cpu(work: WorkDefinition, result: JsonValue) -> bool:
             "extracting_images",
         }
     elif work.kind == REFRESH_EBAY_SEARCH_WORK_KIND:
-        return stage in {"items_complete", "collecting_images"}
+        return stage in {"items_complete", "queueing_routes", "collecting_images"}
     return False
 
 

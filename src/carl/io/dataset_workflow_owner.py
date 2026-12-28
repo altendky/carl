@@ -196,7 +196,11 @@ class DatasetWorkflowOwner:
 
 
 def _open_owner(
-    directories: CarlDirectories, definition: DatasetWorkflowDefinition, *, resume: bool
+    directories: CarlDirectories,
+    definition: DatasetWorkflowDefinition,
+    *,
+    resume: bool,
+    recover_terminal: bool = False,
 ) -> DatasetWorkflowOwner:
     gate = dataset_workflow_gate(directories, allow_reserved=True)
     descriptor = gate.__enter__()
@@ -219,12 +223,16 @@ def _open_owner(
                 raise DatasetWorkflowFenceLost(
                     "Dataset workflow definition and queued binding are immutable"
                 )
-            if not resume or previous.state in TERMINAL_DATASET_WORKFLOW_STATES:
+            if not resume or (
+                previous.state in TERMINAL_DATASET_WORKFLOW_STATES and not recover_terminal
+            ):
                 raise DatasetWorkflowBusy(
                     "Dataset workflow already exists; resume a nonterminal generation"
                 )
             if previous.lock_identity != lock_identity(descriptor):
                 raise DatasetWorkflowFenceLost("Dataset workflow lock inode changed")
+            if previous.state in TERMINAL_DATASET_WORKFLOW_STATES:
+                return DatasetWorkflowOwner(directory, descriptor, gate, previous)
         fence = DatasetWorkflowFence(
             workflow_identifier=definition.workflow_identifier,
             generation=1 if previous is None else previous.fence.generation + 1,
@@ -255,11 +263,17 @@ def _open_owner(
 
 @asynccontextmanager
 async def open_dataset_workflow(
-    directories: CarlDirectories, definition: DatasetWorkflowDefinition, *, resume: bool = False
+    directories: CarlDirectories,
+    definition: DatasetWorkflowDefinition,
+    *,
+    resume: bool = False,
+    recover_terminal: bool = False,
 ) -> AsyncGenerator[DatasetWorkflowOwner]:
     """Foreground owner: no work row or execution resource is invented."""
 
-    owner = _open_owner(directories, definition, resume=resume)
+    if recover_terminal and not resume:
+        raise ValueError("Terminal dataset recovery requires explicit matching resume")
+    owner = _open_owner(directories, definition, resume=resume, recover_terminal=recover_terminal)
     try:
         yield owner
     except BaseException as error:

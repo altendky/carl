@@ -27,10 +27,18 @@ def _integer(value: object) -> int:
     return value
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class AdmissionFacts:
     occupied: dict[str, int]
     rows: tuple[tuple[SQLiteValue, ...], ...]
+    preferred_work_identifier: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GateResult:
+    allowed: bool
+    lane: FairLane | None
+    preferred_work_identifier: str | None = None
 
 
 def clear_offer(connection: Connection, scope: str, lane: FairLane, work: str) -> None:
@@ -59,6 +67,9 @@ def prepare_admission(
         )
     ).fetchall()
     occupied = {str(row[0]): _integer(row[1]) for row in occupied_rows}
+    # Match discovery's aged (original readiness, work ID) order. Ordinary
+    # priority/backoff ties can otherwise select an offered row the driver
+    # never submits, repeatedly rejecting its capacity-limited page head.
     rows = (
         connection.execute(
             """SELECT offer.work_item_id,offer.stage_id,offer.signature,offer.resources_json,
@@ -81,9 +92,18 @@ def prepare_admission(
             workspace.sequence,owner.workspace_key,roots.sequence,owner.root_request_identifier,
             CASE WHEN f.ready_since_utc_ns<=? THEN 0 ELSE 1 END,
             CASE WHEN f.ready_since_utc_ns<=? THEN f.ready_since_utc_ns ELSE 0 END,
+            CASE WHEN f.ready_since_utc_ns<=? THEN offer.work_item_id ELSE '' END,
             f.priority DESC,f.available_at_utc_ns,f.created_at_utc_ns,offer.work_item_id
         LIMIT 256""",
-            (scope, lane.value, now, now, now - FAIR_AGING_NS, now - FAIR_AGING_NS),
+            (
+                scope,
+                lane.value,
+                now,
+                now,
+                now - FAIR_AGING_NS,
+                now - FAIR_AGING_NS,
+                now - FAIR_AGING_NS,
+            ),
         )
     ).fetchall()
     return AdmissionFacts(occupied, tuple(rows))
@@ -100,6 +120,7 @@ def finish_admission(
     capacities: dict[str, int],
     now: int,
 ) -> bool:
+    facts.preferred_work_identifier = None
     occupied, rows = facts.occupied, facts.rows
     candidates: list[tuple[str, str, tuple[ResourceRequest, ...], int]] = []
     for row in rows:
@@ -168,18 +189,20 @@ def finish_admission(
             ),
         )
         if decision.intent is not None:
+            facts.preferred_work_identifier = decision.intent.identifier
             return decision.intent.identifier == work_identifier
     for identifier, _, requests, _ in candidates:
         if all(
             occupied.get(request.name, 0) + request.units <= capacities.get(request.name, 0)
             for request in requests
         ):
+            facts.preferred_work_identifier = identifier
             return identifier == work_identifier
     # Actual resource/network/work admission still explains this target's decline.
     return True
 
 
-def gate(
+def gate_result(
     connection: Connection,
     *,
     scope: str,
@@ -192,7 +215,7 @@ def gate(
     resident: bool,
     ebay_cooldowns: Mapping[str, int],
     facebook_cooldowns: Mapping[str, int],
-) -> tuple[bool, FairLane | None]:
+) -> GateResult:
     """Publish this live offer and arbitrate without leaving the writer thread."""
     if (
         connection.execute(
@@ -200,7 +223,7 @@ def gate(
         ).fetchone()
         is None
     ):
-        return True, None
+        return GateResult(True, None)
     lane = fair_offer.lane_for(resources, resident=resident)
     row = connection.execute(
         "SELECT ready_since_utc_ns FROM fair_ready WHERE work_item_id=?", (work_identifier,)
@@ -232,7 +255,7 @@ def gate(
         ebay_cooldowns=ebay_cooldowns,
         facebook_cooldowns=facebook_cooldowns,
     )
-    return finish_admission(
+    allowed = finish_admission(
         connection,
         facts,
         eligible,
@@ -241,4 +264,40 @@ def gate(
         work_identifier=work_identifier,
         capacities=capacities,
         now=now_utc_ns,
-    ), lane
+    )
+    return GateResult(
+        allowed,
+        lane,
+        facts.preferred_work_identifier if not allowed else None,
+    )
+
+
+def gate(
+    connection: Connection,
+    *,
+    scope: str,
+    work_identifier: str,
+    stage_identifier: str | None,
+    signature: str,
+    resources: tuple[ResourceRequest, ...],
+    capacities: dict[str, int],
+    now_utc_ns: int,
+    resident: bool,
+    ebay_cooldowns: Mapping[str, int],
+    facebook_cooldowns: Mapping[str, int],
+) -> tuple[bool, FairLane | None]:
+    """Retain the tuple gate API while sharing the authoritative selection."""
+    result = gate_result(
+        connection,
+        scope=scope,
+        work_identifier=work_identifier,
+        stage_identifier=stage_identifier,
+        signature=signature,
+        resources=resources,
+        capacities=capacities,
+        now_utc_ns=now_utc_ns,
+        resident=resident,
+        ebay_cooldowns=ebay_cooldowns,
+        facebook_cooldowns=facebook_cooldowns,
+    )
+    return result.allowed, result.lane

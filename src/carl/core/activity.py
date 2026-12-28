@@ -137,6 +137,9 @@ class ActivitySnapshot(StrictModel):
     database_processes: tuple[DatabaseProcessActivity, ...] = Field(default=(), max_length=8)
     database_process_count: int | None = Field(default=None, ge=0)
     process_omitted_count: int = Field(default=0, ge=0)
+    execution_owner_active: bool | None = None
+    execution_recovery_required: bool = False
+    execution_status_hint: str | None = None
     work_kind_groups_omitted: int | None = Field(default=None, ge=0)
     work_kind_groups_truncated: bool = False
     network_path_groups_omitted: int | None = Field(default=None, ge=0)

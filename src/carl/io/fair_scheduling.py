@@ -17,24 +17,17 @@ from carl.core.json import decode_json, encode_json
 from carl.core.models import JsonValue
 from carl.core.resources import ResourceRequest
 from carl.core.work import WorkRequester
-from carl.io import fair_discovery, fair_gate
+from carl.io import fair_discovery, fair_gate, fair_owner_native
 from carl.io.fair_offer import _OFFER_UPSERT, _offer_values
 from carl.io.fair_offer import FairOffer as FairOffer
 from carl.io.fair_offer import initial_offer_signature as initial_offer_signature
 from carl.io.fair_offer import lane_for as lane_for
+from carl.io.fair_owner_native import LEGACY_CONTEXT as LEGACY_CONTEXT
+from carl.io.fair_owner_native import _immediate_parent_kind as _immediate_parent_kind
+from carl.io.fair_owner_native import workspace_key as workspace_key
 
 if TYPE_CHECKING:
     from apsw import AsyncConnection, Connection
-
-LEGACY_CONTEXT = SchedulingContext(root_request_identifier="legacy")
-
-
-def workspace_key(context: SchedulingContext) -> str:
-    return encode_json(
-        ["workspace", context.workspace_identifier]
-        if context.workspace_identifier is not None
-        else ["root", context.root_request_identifier]
-    )
 
 
 def _refresh_sql(identifier: str) -> str:
@@ -292,32 +285,12 @@ async def enabled(connection: AsyncConnection, scope: str) -> bool:
 async def ensure_services(
     connection: AsyncConnection, context: SchedulingContext, root_key: str, key: str
 ) -> None:
-    await connection.execute(
-        """INSERT OR IGNORE INTO fair_workspace_service
-        (scope,lane,service_class,workspace_key,sequence,ready_count)
-        SELECT l.scope,l.lane,?,?,l.sequence,
-            (SELECT count(*) FROM fair_ready f WHERE f.workspace_key=?
-                AND f.service_class=? AND f.lane=l.lane AND f.active=1)
-        FROM fair_lanes l WHERE NOT EXISTS(SELECT 1 FROM fair_workspace_service s
-            WHERE s.scope=l.scope AND s.lane=l.lane AND s.service_class=? AND s.workspace_key=?)""",
-        (
-            context.service_class.value,
-            key,
-            key,
-            context.service_class.value,
-            context.service_class.value,
-            key,
-        ),
-    )
-    await connection.execute(
-        """INSERT OR IGNORE INTO fair_root_service
-        (scope,lane,service_class,workspace_key,root_request_identifier,sequence,ready_count)
-        SELECT l.scope,l.lane,?,?,?,l.sequence,
-            (SELECT count(*) FROM fair_ready f WHERE f.root_request_identifier=?
-                AND f.lane=l.lane AND f.active=1)
-        FROM fair_lanes l WHERE NOT EXISTS(SELECT 1 FROM fair_root_service s
-            WHERE s.scope=l.scope AND s.lane=l.lane AND s.root_request_identifier=?)""",
-        (context.service_class.value, key, root_key, root_key, root_key),
+    await connection.async_run(
+        fair_owner_native.ensure_services,
+        cast("Connection", cast(object, connection)),
+        context,
+        root_key,
+        key,
     )
 
 
@@ -347,124 +320,30 @@ async def initialize_legacy_lease_projection(connection: AsyncConnection) -> Non
     )
 
 
+async def _scheduling_owner(
+    connection: AsyncConnection, work_identifier: str
+) -> tuple[SchedulingContext, str, str]:
+    return await connection.async_run(
+        fair_owner_native._scheduling_owner,
+        cast("Connection", cast(object, connection)),
+        work_identifier,
+    )
+
+
 async def scheduling(connection: AsyncConnection, work_identifier: str) -> SchedulingContext:
-    row = await (
-        await connection.execute(
-            "SELECT scheduling_json FROM work_scheduling WHERE work_item_id=?", (work_identifier,)
-        )
-    ).fetchone()
-    if row is None:
-        exists = await (
-            await connection.execute("SELECT 1 FROM work_items WHERE id=?", (work_identifier,))
-        ).fetchone()
-        if exists is None:
-            raise KeyError(work_identifier)
-        return LEGACY_CONTEXT
-    return SchedulingContext.model_validate_json(str(row[0]))
-
-
-def _immediate_parent_kind(kind: tuple[str, ...]) -> bool:
-    return kind[:3] in {
-        ("carl", "facebook", "search_refresh"),
-        ("carl", "ebay", "search_refresh"),
-        ("carl", "facebook", "listing_details"),
-        ("carl", "marketplace", "pipeline_listing"),
-    } or kind in {("carl", "facebook", "analysis_batch"), ("carl", "ebay", "followup")}
+    context, _, _ = await _scheduling_owner(connection, work_identifier)
+    return context
 
 
 async def assign_owner(
     connection: AsyncConnection, work_identifier: str, requester: WorkRequester
 ) -> None:
-    context = requester.scheduling
-    inherited_key: str | None = None
-    inherited_workspace: str | None = None
-    if requester.parent_work_identifier is not None:
-        parent = await scheduling(connection, requester.parent_work_identifier)
-        if context is not None and context != parent:
-            raise ValueError(
-                "Scheduling context differs from the explicit parent's canonical owner"
-            )
-        context = parent
-        row = await (
-            await connection.execute(
-                "SELECT root_request_identifier,workspace_key FROM work_scheduling WHERE work_item_id=?",
-                (requester.parent_work_identifier,),
-            )
-        ).fetchone()
-        inherited_key, inherited_workspace = (
-            ('["legacy"]', '["legacy"]') if row is None else (str(row[0]), str(row[1]))
-        )
-    existing = await (
-        await connection.execute(
-            "SELECT 1 FROM work_scheduling WHERE work_item_id=?", (work_identifier,)
-        )
-    ).fetchone()
-    if existing is not None:
-        return
-    if context is None:
-        # Only recognized immediate-work parent IDs and strong child context keys
-        # are scheduling ancestry. Arbitrary evidence strings are not authority.
-        identifier_is_parent = _immediate_parent_kind(requester.kind)
-        row = await (
-            await connection.execute(
-                """SELECT work.id FROM work_items work WHERE work.id!=? AND work.id IN (
-                ?,json_extract(?,'$.search_refresh_work_identifier'),
-                json_extract(?,'$.root_work_identifier'),json_extract(?,'$.listing_details_work_identifier'),
-                (SELECT work_item_id FROM work_operations WHERE operation_id=?))
-                ORDER BY work.created_at_utc_ns,work.id LIMIT 1""",
-                (
-                    work_identifier,
-                    requester.identifier if identifier_is_parent else None,
-                    encode_json(requester.context),
-                    encode_json(requester.context),
-                    encode_json(requester.context),
-                    requester.context.get("operation_identifier")
-                    if requester.kind == ("carl", "http", "acquisition")
-                    and isinstance(requester.context, dict)
-                    and isinstance(requester.context.get("operation_identifier"), str)
-                    else None,
-                ),
-            )
-        ).fetchone()
-        if row is not None:
-            context = await scheduling(connection, str(row[0]))
-            parent_row = await (
-                await connection.execute(
-                    "SELECT root_request_identifier,workspace_key FROM work_scheduling WHERE work_item_id=?",
-                    (str(row[0]),),
-                )
-            ).fetchone()
-            inherited_key, inherited_workspace = (
-                ('["legacy"]', '["legacy"]')
-                if parent_row is None
-                else (str(parent_row[0]), str(parent_row[1]))
-            )
-        elif requester.kind in {
-            ("carl", "mcp", "create_workspace_search"),
-            ("carl", "mcp", "create_workspace_search_revision"),
-            ("carl", "mcp", "request_workspace_refresh"),
-            ("carl", "mcp", "request_selection_analyses"),
-        }:
-            context = SchedulingContext(
-                root_request_identifier=work_identifier, workspace_identifier=requester.identifier
-            )
-        elif requester.kind[:2] == ("carl", "mcp"):
-            workspace = None
-            if requester.kind[-1] == "request_listing_route_refresh":
-                route = await (
-                    await connection.execute(
-                        "SELECT json_extract(payload_json,'$.request.workspace_record_identifier') FROM work_items WHERE id=?",
-                        (work_identifier,),
-                    )
-                ).fetchone()
-                workspace = None if route is None or route[0] is None else str(route[0])
-            context = SchedulingContext(
-                root_request_identifier=work_identifier, workspace_identifier=workspace
-            )
-        else:
-            context = LEGACY_CONTEXT
-            inherited_key, inherited_workspace = '["legacy"]', '["legacy"]'
-    await store_owner(connection, work_identifier, context, inherited_key, inherited_workspace)
+    await connection.async_run(
+        fair_owner_native.assign_owner,
+        cast("Connection", cast(object, connection)),
+        work_identifier,
+        requester,
+    )
 
 
 async def store_owner(
@@ -474,26 +353,14 @@ async def store_owner(
     root_key: str | None = None,
     key: str | None = None,
 ) -> None:
-    root_key = (
-        encode_json(["root", context.root_request_identifier]) if root_key is None else root_key
+    await connection.async_run(
+        fair_owner_native.store_owner,
+        cast("Connection", cast(object, connection)),
+        work_identifier,
+        context,
+        root_key,
+        key,
     )
-    key = workspace_key(context) if key is None else key
-    row = await (
-        await connection.execute(
-            "SELECT scheduling_json FROM fair_roots WHERE root_request_identifier=?", (root_key,)
-        )
-    ).fetchone()
-    if row is not None and SchedulingContext.model_validate_json(str(row[0])) != context:
-        raise ValueError("A scheduling root cannot change workspace or service class")
-    await connection.execute(
-        "INSERT OR IGNORE INTO fair_roots VALUES (?,?,?,?)",
-        (root_key, key, context.service_class.value, context.model_dump_json()),
-    )
-    await connection.execute(
-        "INSERT OR IGNORE INTO work_scheduling VALUES (?,?,?,?,?)",
-        (work_identifier, root_key, key, context.service_class.value, context.model_dump_json()),
-    )
-    await ensure_services(connection, context, root_key, key)
 
 
 async def backfill_owner(
@@ -765,16 +632,7 @@ async def charge(
     token: str,
     now: int,
 ) -> FairAdmission:
-    context = await scheduling(connection, work_identifier)
-    owner = await (
-        await connection.execute(
-            "SELECT root_request_identifier,workspace_key FROM work_scheduling WHERE work_item_id=?",
-            (work_identifier,),
-        )
-    ).fetchone()
-    root_key, key = (
-        ('["legacy"]', '["legacy"]') if owner is None else (str(owner[0]), str(owner[1]))
-    )
+    context, root_key, key = await _scheduling_owner(connection, work_identifier)
     await ensure_services(connection, context, root_key, key)
     await connection.execute(
         "UPDATE fair_lanes SET sequence=sequence+1, interactive_streak=CASE WHEN ?='interactive' THEN min(interactive_streak+1,?) ELSE 0 END WHERE scope=? AND lane=?",
