@@ -11,6 +11,7 @@ from carl._tests.test_compact_review import _acquisition, _projection
 from carl._tests.test_marketplace_listing import _publish, _record
 from carl._tests.test_mixed_workspace import _complete
 from carl._tests.test_review_workspace import _search_run_value
+from carl._tests.test_travel_record_lookup import _completed
 from carl.core.compact_review import compact_workspace_listing
 from carl.core.composed_projection import (
     ComposedListingFilters,
@@ -39,6 +40,11 @@ from carl.core.review_workspace import (
     WorkspaceListingReview,
 )
 from carl.core.travel import TravelDestination, TravelEstimate, TravelFilters
+from carl.core.travel_refresh import (
+    TRAVEL_ESTIMATE_RECORD_KIND,
+    TravelEstimateRecord,
+    travel_destination_identity,
+)
 from carl.io.sqlite import Database
 from carl.review import ReviewApplication
 
@@ -50,6 +56,9 @@ class FakeTravelService:
         self.batches: list[tuple[TravelDestination, ...]] = []
 
     async def origin_identity(self) -> str:
+        return self.identity
+
+    async def cached_origin_identity(self) -> str | None:
         return self.identity
 
     async def estimate_many(
@@ -146,6 +155,47 @@ async def _listing_records(database: Database, *, mixed: bool) -> None:
         )
 
 
+async def _retained_estimates(
+    database: Database, service: FakeTravelService, *, mixed: bool
+) -> None:
+    application = ReviewApplication(database, database.path.parent)
+    identifiers = ("1001", "1002", "1003") + (("ebay:256123456789",) if mixed else ())
+    projections = tuple(
+        [
+            await application.get_composed_listing(
+                GetComposedListingRequest(listing_identifier=identifier, include_travel=False)
+            )
+            for identifier in identifiers
+        ]
+    )
+    destinations, _ = await application._travel_inputs(projections)
+    estimates = await service.estimate_many(destinations)
+    await _completed(
+        database,
+        "retained-routes",
+        *tuple(
+            RecordDraft(
+                identifier=f"retained-{identifier}",
+                kind=TRAVEL_ESTIMATE_RECORD_KIND,
+                schema_version=1,
+                value=TravelEstimateRecord(
+                    record_identifier=f"retained-{identifier}",
+                    listing_id=identifier,
+                    origin_identity=service.identity,
+                    destination_identity=travel_destination_identity(destination),
+                    destination=destination,
+                    estimate=estimate.model_copy(update={"expires_at_utc": "2099-01-01T00:00:00Z"}),
+                    recorded_at_utc="2026-01-01T00:00:00Z",
+                ).model_dump(mode="json"),
+            )
+            for identifier, destination, estimate in zip(
+                identifiers, destinations, estimates, strict=True
+            )
+        ),
+    )
+    service.batches.clear()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_travel_filters_before_pagination_and_origin_scopes_cursor(
@@ -154,6 +204,7 @@ async def test_travel_filters_before_pagination_and_origin_scopes_cursor(
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         await _listing_records(database, mixed=mixed)
         service = FakeTravelService()
+        await _retained_estimates(database, service, mixed=mixed)
         application = ReviewApplication(database, tmp_path, travel_service=service)
         request = ListComposedSearchRequest(
             search_run_record_identifier="fb-run",
@@ -186,6 +237,7 @@ async def test_travel_filters_before_pagination_and_origin_scopes_cursor(
             _ = await application.list_composed_search(
                 request.model_copy(update={"cursor": first.next_cursor})
             )
+        service.identity = "origin-one"
         strict_page = await application.list_composed_search(
             request.model_copy(
                 update={
@@ -200,7 +252,7 @@ async def test_travel_filters_before_pagination_and_origin_scopes_cursor(
             )
         )
         assert [item.listing_identifier for item in strict_page.listings] == ["1001"]
-        assert any(len(batch) > 1 for batch in service.batches)
+        assert service.batches == []
 
 
 @pytest.mark.anyio
@@ -208,6 +260,7 @@ async def test_workspace_reads_batches_and_offline_opt_out(tmp_path: Path) -> No
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         await _listing_records(database, mixed=False)
         service = FakeTravelService()
+        await _retained_estimates(database, service, mixed=False)
         application = ReviewApplication(database, tmp_path, travel_service=service)
         workspace = await application.create_review_workspace(
             CreateReviewWorkspaceRequest(
@@ -271,10 +324,12 @@ def test_travel_estimate_survives_all_review_views_without_revision_change() -> 
     assert rehydrate_review_batch_item(intern_review_batch_item(item)) == item
     review = WorkspaceListingReview.model_validate(projection.model_dump(mode="python"))
     assert compact_workspace_listing(review).listing.projection.route_estimate == estimate
-    assert (
-        paged_review_acquisition(_acquisition((item,))).batch.items[0].projection.route_estimate
-        == estimate
-    )
+    route = paged_review_acquisition(_acquisition((item,))).batch.items[0].projection.route_estimate
+    assert route is not None
+    assert route.status == estimate.status
+    assert route.distance_meters == estimate.distance_meters
+    assert route.duration_seconds == estimate.duration_seconds
+    assert route.unavailable_reason == estimate.unavailable_reason
     assert projection.projection_revision == original.projection_revision
     assert not composed_listing_matches_filters(
         original,
@@ -310,6 +365,5 @@ async def test_ebay_item_location_reaches_travel_service(tmp_path: Path) -> None
         )
         assert projection.location is not None
         assert projection.location.value == "Sample Town, US"
-        assert service.batches[0][0].label == "Sample Town, US"
-        assert projection.route_estimate is not None
-        assert projection.route_estimate.status == "unavailable"
+        assert service.batches == []
+        assert projection.route_estimate is None

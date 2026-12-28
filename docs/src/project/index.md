@@ -257,9 +257,9 @@ not invent a mobile sticky-session lifetime. Import its separate password with
 `carl configure-decodo-credential datacenter` before using that route.
 
 Facebook and eBay image downloads, seller descriptions and other HTTP phases
-share the configured HTTP resource budget. Its default is 25 simultaneous
-requests per database and host coordination scope. CPU decoding uses the separate
-CPU budget, so waiting for validation does not retain an HTTP slot. Worker startup
+share the worker's configured HTTP resource budget, defaulting to 25 simultaneous
+requests for its database. CPU decoding is unmetered in the logical worker. Physical calls still
+drain before their ownership is released. Worker startup
 retires the exact built-in image, description, analysis and coordinator capacity
 constraints that these resource budgets replace, including persisted constraints
 from older releases. Their definitions and retirement provenance remain available
@@ -382,6 +382,9 @@ and ownership semantics of Chia's `DBWrapper2` while avoiding its
 `asyncio`/`aiosqlite` dependency. Query-only mode is set and verified for every
 reader rather than assumed from pool membership. Evidence-store, durable-queue,
 and worker operations use this layer and share the same managed lifetime.
+Before a reader returns to the pool, unfinished SQL cursors are finalized and its native
+transaction state is checked. Committing a transaction alone does not release a WAL snapshot
+held by an unfinished `SELECT`; reusing such a reader could return old execution revisions.
 
 Each connection uses an async busy handler that yields between retries against a
 monotonic deadline, defaulting to 30 seconds. A contending transaction therefore lets
@@ -416,97 +419,85 @@ Records are append-only in ordinary operation. There is no deletion workflow.
 
 ## Durable work scheduling
 
-All collection, extraction, image processing, and later assessment work enters
-a bounded pool. A fixed number of Trio workers claim work; Carl does not create
-one task per pending item and leave those tasks waiting on database or network
-limits. Different work kinds and network activities may have separate worker
-limits.
+MCP and CLI submit small durable requests to one SQLite database. Exactly one worker
+owns execution for that database. A stable adjacent `.execution-owner.lock` file
+excludes a second worker; native children inherit the ownership descriptor so a
+replacement cannot start while a surviving child still owns execution. Request-only
+clients and monitors do not acquire this lock. Use a local filesystem supporting
+`flock`, and do not replace or unlink live ownership files.
 
-Expensive adapters additionally share resource permits across worker, CLI, and
-MCP operations opened through `Database.managed`. Initial capacities are 25
-HTTP acquisitions, 4 CPU units, and 10 analysis
-processes. `CARL_RESOURCE_HTTP`, `CARL_RESOURCE_CPU`, and `CARL_RESOURCE_ANALYSIS`
-configure positive integer capacities; embedding callers can supply
-`resource_capacities` to `Database.managed`. These are local capacity settings,
-separate from explicit custom policy, hosted travel pacing and logical work ownership. SQLite
-writes remain short serialized transactions and consume no execution permit.
-Parsing and image validation each reserve one CPU unit; native build commands
-reserve their configured thread count.
+The worker schedules a bounded frontier of at most 256 phases in memory. It creates
+tasks only for phases that fit the available resource vector, and applies workspace,
+request and interactive/background fairness there. Default capacities are 25 HTTP
+requests and 10 analysis processes. CPU work is currently unmetered in the logical
+worker: CPU phase labels remain for classification and physical cleanup, but do not
+require capacity or weighted-drain admission. `CARL_RESOURCE_HTTP` and
+`CARL_RESOURCE_ANALYSIS` set positive integer capacities;
+embedding callers can supply `resource_capacities` to `Database.managed`. These
+capacities belong to this database's worker, not a host-wide pool across unrelated
+databases. `CARL_RESOURCE_CPU` still configures legacy direct resource contexts, but
+does not limit the logical worker, including restored CPU phases and native builds.
+The ready frontier, 64 running-callback bound, metadata limit and underlying thread
+executor still bound concurrency; this change does not create an unlimited executor.
 
-The coordination boundary is one evidence database and one host identity
-(`CARL_RESOURCE_HOST`, defaulting to the hostname). It does not enforce a
-host-wide limit across unrelated databases, containers with distinct host
-identities, or separate machines. Participants must share the database and its
-adjacent `.resource-permits` guard directory on a local filesystem supporting
-`flock`; do not rename, delete, or replace live guard files. Low-level adapters
-used without an evidence-database context have no shared admission policy.
+Phase transitions, capacity accounting and fairness do not write lease or permit
+rows. SQLite transactions retain meaningful durable milestones: logical attempt
+start, authorization before a paid request, received raw evidence, dependency
+subscriptions and terminal outcomes. The same transaction publishes checkpoint
+evidence and its continuation, with exact coordinator epoch, token and revision
+checks. Completed physical phases release their resource reservations before
+milestone publication; paid-request authorization still occurs before dispatch
+within an admitted HTTP phase. Hosted geocoding pacing and the marketplace
+page-attempt budget remain in force.
 
-An operation reserves all requested budgets in one transaction or none, then
-executes outside SQLite. A 60-second lease renews every 20 seconds. Changing a
-registered capacity while any permit occupies the scope fails clearly; apply
-configuration changes when the scope is idle. Expired reservations still count
-until their execution guard can be acquired. A paused live owner therefore
-cannot create overlapping physical execution simply by missing a heartbeat.
-Failure and cancellation release capacity after cleanup. CPU calls wait for
-their actual thread to exit; analysis runs under a supervisor retaining its
-guard and an independent deadline if Carl dies. Recovery assumes the local
-kernel's lock semantics and an intact supervisor; killing that supervisor
-separately from its analysis child is outside this failure boundary.
+Prepared logical claims, request authorizations and milestones without follow-on
+intake begin their transaction and execute SQL in one database-thread call. A
+second call commits or rolls back before acknowledging the result. Cancellation
+before commit waits for the SQL callback to drain, then rolls it back. Milestones
+with asynchronous follow-on intake retain their existing atomic transaction.
+Owned outer native transactions use explicit SQL so SQLite disk I/O releases
+Python's GIL. Nested transactions retain APSW savepoints. Intake discovery,
+reconciliation and retry-history reads also materialize within one native
+snapshot call. Ownership checks read fence fields without decoding retained
+checkpoint payloads.
 
-Resource tokens are never reused. Renewal, release, and reclamation check exact
-ownership, and `ResourcePermit.publishing()` validates before and after writes
-inside their transaction. Durable work publication also retains its existing
-work-lease fence. HTTP admission precedes transport execution; CPU permits
-cover parsing and image validation, and analysis permits cover the owned child
-process. Stages release resources when their adapter call finishes. Dispatch
-admission and fairness are separate scheduler concerns.
+Ordinary inbox admissions prepare immutable commands outside the writer, then
+commit at most eight attempt starts and their retry-history reads together.
+Each command retains its own receipt and ownership fence; phases enter the
+ready frontier only after commit. A stale command rolls the group back before
+the original commands are retried individually. Dataset workflows, same-owner reuse,
+cancellation cleanup and initial dependency checkpoints remain serial barriers.
+This reduces transaction count while retaining the existing dispatch gate.
 
-Counts are supplemented by per-operation bounds: HTTP body limits, bounded
-100 MB decompression (including each stacked encoding), 40-million-pixel image
-validation, and bounded analysis stdout/stderr (8 MiB/1 MiB, 8 MiB combined).
-Hitting an analysis output bound terminates and reaps the child and records
-`claude_output_limit`. These bounds do not constitute a whole-process RSS cap.
+Resources return only after the physical operation finishes. Cancellation waits for
+actual threads and child cleanup. Uncertain cleanup fails the coordinator and retains
+capacity rather than admitting overlapping work. Warm routing engines and resident
+clients hold separate in-memory lifetime reservations. A stopped worker leaves its
+durable attempt recoverable; explicit work cancellation records a different intent.
 
-The stage foundation separates a logical work attempt and its operation from
-individual execution leases. A versioned stage records resource requirements,
-eligibility, settled-work dependencies, immutable checkpoint inputs, and an
-optional resident-session identity. Continuation payloads are limited to 64 KiB;
-response bytes and secrets belong in their existing evidence/session owners.
-Stage registration does not consume an attempt. Nonblocking admission reserves
-resources, applicable HTTP admission, work ownership, and the stage execution
-in one transaction or rolls all of them back. Time, dependency, outage, and
-capacity waits leave durable pending stages without execution leases.
+At startup, a replacement worker adopts incomplete logical attempts under a new
+epoch. A previously authorized request with an uncertain outcome cannot silently
+dispatch again. Retained raw evidence resumes processing without another request.
+The one-time legacy conversion also requires old per-token execution guards before
+retiring expired lease rows. Status is a bounded advisory snapshot written at most
+once a second; it never authorizes execution or substitutes for the physical lock.
 
-Suspension publishes checkpoint evidence within the same logical operation.
-Resuming rotates execution/publication tokens while preserving the work
-attempt and acquisition retry budget. Actual `RetryWork` remains a new logical
-attempt. Work explicitly registered with stages stays routed to stages across
-such retries, so legacy workers cannot seize a waiting continuation. Network
-activities have execution-specific identities. Generic/custom policies can retain
-stable holdoff decisions; repeated admission polls neither consume their rate
-starts nor postpone eligibility. Built-in marketplace pacing is retired.
-Dependencies may settle successfully, fail, or be cancelled; the resumed
-handler inspects their outcomes.
+Per-operation bounds remain: HTTP body limits, bounded 100 MB decompression
+(including each stacked encoding), 40-million-pixel image validation, and bounded
+analysis stdout/stderr (8 MiB/1 MiB, 8 MiB combined). Hitting an analysis output bound
+terminates and reaps the child and records `claude_output_limit`. These bounds do
+not constitute a whole-process RSS cap.
 
-`StageManager` obtains a local execution guard before admission, renews all
-stage/work/resource/network ownership together, and adopts reserved resource
-units in common adapters. Local child operations share a reservation's unit
-limits. Finalization stops new borrowers and drains actual CPU/HTTP/analysis
-operations before releasing capacity. Expired stages recover only after their
-exact host/database guard can be held. Stale tokens cannot publish through a
-replacement execution, and publication plus stage completion share one
-transaction. Unadmitted polls discard their unused guard files; admitted token
-guards remain stable.
+Versioned phase definitions record resource requirements, eligibility, settled-work
+dependencies, checkpoint inputs and optional resident identity. Continuation payloads
+are limited to 64 KiB; response bytes and secrets stay in evidence/session owners.
+Pure transitions remain in memory within the same operation and request budget.
+An actual `RetryWork` starts a new logical attempt.
 
-Dispatcher discovery has bounded keyset pages of work and stage metadata, ordered by
-priority, eligibility, creation time and identifier. Scans exclude retained payloads, results,
-errors and full leases; a selected work snapshot fences initial registration against cancellation,
-definition changes and competing registrars. Completed stage history permits a fresh retry attempt.
-Explicit legacy recovery excludes pending or active staged work. Stage recovery processes at most
-32 candidates per call, retaining a fixed pass time and advancing past busy guards across calls.
-Full lease reads occur only after the matching physical guard is acquired. Storage schema 18 adds
-dispatch/recovery indices without rewriting evidence or ownership. These APIs prepare the shared
-runtime cutover; they do not switch the legacy worker pool to stage dispatch.
+Dependency waits checkpoint their exact input revisions and leave the ready frontier,
+so waiting parents cannot prevent their children from being admitted. The worker
+re-admits them after relevant progress. Dependencies can succeed, fail or be cancelled;
+the resumed handler inspects their outcomes.
 
 Schema 19 stores the existing canonical acquisition-resource identity as derived work
 metadata and indexes live leased/cancelling peers. Claim and resume checks compare these
@@ -560,9 +551,8 @@ with a per-cookie overhead allowance. It does not measure whole-process RSS or
 native transport connection buffers. HTTP/CPU body and concurrency bounds
 remain separate.
 
-Each resident executes requests sequentially in one task. A pool-owned heartbeat
-renews ownership without keeping an execution scope around the provider context.
-Between HTTP and CPU phases the actor retains its client, cookies and small
+Each resident executes one phase at a time under its logical work/operation/session
+identity. It has no database lease or heartbeat. Between HTTP and CPU phases it retains its client, cookies and small
 session material while releasing execution resources. Raw bodies are externally
 checkpointed before CPU waits; publication buffers and progress arrays are not
 retained in idle actor state. Child eBay document/extraction operations publish
@@ -570,10 +560,10 @@ in the same short transaction as their parent stage, preserving their component
 identities and the current execution's provenance without bypassing the parent
 publication fence. The logical parent retains its original start metadata.
 
-A stage's resident identity is enforced by immutable incarnation, generation,
-owner, coordination scope and active execution token. Thirty seconds without
-progress, or a known longer wait, parks and closes the session. A later actor
-explicitly rebinds the pending checkpoint to a fresh incarnation; Facebook always
+A phase's resident identity is checked against the active logical execution and
+its locally registered session. Closing and reopening creates a fresh incarnation.
+Thirty seconds without progress, or a known longer wait, parks and closes the session.
+A later phase reopens the pending checkpoint with a fresh incarnation; Facebook always
 bootstraps new cookies before another request. A retained page response can be
 processed offline first. eBay then bootstraps a fresh homepage before further
 pages, using its retained homepage budget and preserving page request counters;
@@ -594,13 +584,10 @@ charge another request. A replay retains its original planned network-attempt
 metadata and gets a distinct execution-specific activity identity; the durable
 charge and acquisition record carry the actual dispatch ordinal.
 
-Cancellation closes the provider before releasing resident capacity. Failed
-cleanup quarantines the client and its physical guard, so capacity remains
-charged until process death permits guarded recovery. Expiry alone releases
-neither a live resident nor its active stage. Recovery holds both relevant
-guards and validates their exact persisted binding before changing ownership.
-Provider factories must shield their own physical finalizers; their task scopes
-remain in the owning actor throughout their lifetime. Shared route processes
+Cancellation closes the provider before releasing resident capacity. Uncertain
+cleanup retains its lifetime credits and fails the coordinator; a timer alone
+does not prove disposal. Provider factories shield their physical finalizers and
+must permit their client to be used and closed across sequential phase tasks. Shared route processes
 retain their existing separate provider ownership.
 
 The analysis registry separates CPU evidence preparation, the admitted model
@@ -642,16 +629,17 @@ Standalone routing outside `Database.managed` uses an eagerly closed supervised
 worker and a process-local limit of one; it does not share a durable host budget
 or retain a warm graph between calls.
 
-Native dataset commands have a separate reusable runner. It atomically reserves
-the requested thread count from the shared CPU budget before launch. Requests
-above the configured capacity, or above an already adopted stage allocation,
-fail before starting a command. Nested operations reuse their reserved weight;
-concurrent operations inside a stage cannot each spend the whole allocation.
+Native dataset commands have a separate reusable runner. In the logical worker,
+CPU admission is unmetered and the configured thread count controls the command's
+threads; providers add no separate CPU capacity limit. Legacy direct resource
+contexts outside the logical worker retain weighted CPU admission and reject
+requests above their configured or adopted allocation before launching a command.
 The caller supplies a held private workflow lock, and a stable phase lock
 excludes overlapping executions even when callers share that workflow handle.
 
-On Linux, a fresh supervisor retains CPU, workflow and phase guards and passes
-them through an exec gate to the actual command. It enforces an independent
+On Linux, a fresh supervisor retains workflow and phase guards, together with
+any adopted ownership or resource guards, and passes them through an exec gate
+to the actual command. It enforces an independent
 deadline, kills and reaps descendants on cancellation or parent loss, and writes
 private bounded stdout/stderr logs. Defaults retain at most 8 MiB per stream
 and 16 MiB combined; output overflow either terminates the command or drains
@@ -793,8 +781,9 @@ The initial high-water keys bound each pass: later explicit registrations are
 examined on the next startup. Custom route constraints remain active.
 Older executables can still apply their old direct route caps or register policies;
 restart all workers on the new version to obtain the new behavior consistently.
-Resource capacities coordinate per database and host; the old route ceilings were
-database-wide, so they no longer impose a separate aggregate limit across hosts.
+The logical worker owns its database's HTTP, analysis and resident capacities;
+providers add no separate CPU capacity limit. Legacy direct resource contexts
+retain database/host coordination.
 Marketplace paid-request retry budgets and acquisition sharing still apply.
 Recognized legacy request-rate limits, holdoffs and failure cooldowns are retired,
 including their pending policy deadlines. Explicit user schedules, custom
@@ -804,16 +793,17 @@ custom constraints or provider policy can defer a phase while resource slots are
 
 Stateful marketplace requests run in separate serial actors, bounded by 32 resident
 sessions and 128 MiB of reserved state, with at most 4 MiB per actor. They retain
-session ownership between phases while releasing HTTP and CPU permits. Idle actors
+session ownership between phases while releasing HTTP permits; CPU phases are
+unmetered in the logical worker. Idle actors
 park after 30 seconds; uncertain transport cleanup remains quarantined and charged.
 Transport failures publish their evidence before a resource-free review stage asks
 one coalescing background task to probe connectivity. Durable outage pauses resume
-after restart without holding HTTP or CPU while probing.
+after restart without retaining HTTP capacity while waiting for a probe.
 
-`carl work`, `carl monitor --work` and explicit foreground collection/analysis
-commands own this same scoped runtime. Foreground commands drive only their selected
-work identifiers and explicitly selected follow-on phases. MCP servers start no
-workers implicitly. Legacy queued payload versions remain supported; expired legacy
+`carl work` and `carl monitor --work` own this scoped execution runtime.
+Foreground collection/analysis commands submit durable requests and wait for the
+separate worker; they do not own execution or start a worker implicitly. MCP
+servers also start no workers implicitly. Legacy queued payload versions remain supported; expired legacy
 claims are recovered in bounded pages before stage registration. Shutdown stops
 discovery, joins execution and session owners, and closes provider transports last.
 
@@ -1375,10 +1365,11 @@ kind and type; its known acquisition and body input edges are still retained.
 These failures are discoverable by operation state and registered extractor
 identity without searching logs.
 
-Content decoding and HTML/JSON extraction run in AnyIO's worker-thread pool
-under shared CPU resource admission so CPU work cannot stop Trio lease
-heartbeats. Cancellation waits for the physical call to finish before its
-capacity is released. Durable publication remains fenced in the async worker.
+Content decoding and HTML/JSON extraction run in AnyIO's worker-thread pool.
+CPU admission is unmetered in the logical worker; its callback/frontier bounds
+and the thread executor still constrain concurrency. Cancellation waits for the
+physical call to finish before its ownership is released. Durable publication
+remains fenced in the async worker.
 
 Dedicated diagnostic records and indexed projections remain future work. They
 will support grouping warning and failure codes across request policy, HTTP
@@ -1553,10 +1544,21 @@ Recognized eBay and Facebook CDN renditions can share across hosts; Facebook sig
 are excluded from identity, while sizes, formats, crops, and unknown parameters remain distinct.
 Unknown URL layouts fall back to exact matching. Different signed fetch URLs retain separate jobs
 so a failed expired URL does not suppress a caller's valid alternative. Cached image bytes are
-validated before reuse under shared CPU admission, using the existing 100 MB decoded-image byte
-limit. An already admitted CPU stage reuses its reservation, and external-file verification retains
-that reservation until its thread finishes. Missing, corrupt or oversized storage is not reported
-as a successful cache hit.
+validated before reuse using the existing 100 MB decoded-image byte limit. Physical verification
+remains tracked until its thread finishes; CPU capacity is unmetered in the logical worker.
+Missing, corrupt or oversized storage is not reported as a successful cache hit.
+
+New Facebook image plans look up saved exact renditions only for their current photo-ID/URL
+pairs, in batches of at most 1,000 within one reader snapshot. Artifact lookups materialize their
+bounds and storage rows together with snapshot setup and cleanup in one thread call. Nested
+lookups join the caller's existing transaction. Cancellation waits for physical read cleanup
+before returning the pooled reader. External file reads and integrity checks occur afterward.
+
+When choosing a Facebook image to reuse, metadata ranks candidates before file validation.
+The chooser checks the preferred candidate first and tries the next candidate if its bytes are
+missing or invalid. Exact matches retain priority over adequate source-photo alternatives.
+Validation results are cached only within that invocation; a resumed plan still validates all
+of its previously bound source files.
 
 The refresh itself is durable coordinator work and returns immediately. It enqueues ordinary search,
 item, image, and extraction work items, then returns its lease while those children run in the shared

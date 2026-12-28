@@ -33,6 +33,18 @@ workspaces. The response contains one outcome per track: `queued` for new work,
 does not prevent the remaining tracks from queueing. Queue outcomes describe
 refresh requests; they do not mean acquisition has completed.
 
+Workspace refreshes queue route estimates after listing details and descriptions settle.
+Route work runs independently and appears in workspace work status. It covers listings in the
+refreshed run within `maximum_items`; the refresh result reports selected and skipped counts.
+Historical-only listings need an explicit route refresh. Wait for route jobs to finish, then
+start a fresh review scan before applying strict travel limits.
+
+`location_outside_coverage` is a settled result for the matching origin, destination,
+provider and routing dataset. It remains visible after historical short expiries,
+and active distance or duration limits exclude it even with `include_unknown=true`.
+It is not a missing route and does not appear in route-refresh suggestions. A changed
+dataset or location selects a new route identity.
+
 Active refreshes are reused atomically, including refreshes with previously
 captured options or specification versions. Repeating the call while work is
 active returns its existing work IDs. After a refresh completes, another call
@@ -60,6 +72,13 @@ does not queue acquisition. A subsequent `request_workspace_refresh` captures
 the current version, while refreshes already queued retain their original
 specification. Prior search and refresh ancestry, listing first-seen/last-seen,
 and review history stay attached to the same stable track.
+Current workspace listing views, new review batches, and whole-workspace bulk review apply
+the enabled tracks' latest price bounds to that history. A listing remains eligible if any
+track containing it permits its price. Missing amounts remain visible with a warning; when
+currency is omitted, a unique currency shared by the matching tracks permits comparison and
+is flagged as inferred. Explicit conflicting currencies remain visible with a warning.
+Changing the track scope requires a fresh cursor. Raw listing evidence, issued batches, and
+explicit frozen selections retain access to the underlying history.
 Wait for a prior-version refresh to settle before queueing the revised one. The
 enqueue transaction checks the captured version again, so a concurrent edit
 cannot queue an outdated specification after the edit has committed. If initial
@@ -211,8 +230,10 @@ search or refresh history.
 
 `list_workspace_listings` returns a compact, cursor-paged index over the
 deduplicated union of every completed track and its bounded refresh ancestry.
-Its rows contain browsing fields, availability, image and analysis presence,
-and one aggregate revision token without repeating field-level evidence.
+Its rows contain bounded browsing fields and availability, without loading full
+galleries, analyses or review revisions. Preview image URLs are opt-in with
+`include_preview_images: true`. Exact image counts, analysis availability and
+revision hashes are omitted when they have not been loaded.
 `get_workspace_listing` is the drill-down for the full composed projection and
 its evidence. An item present in several phrases is returned once. Both
 old-only and new-only results remain candidates; absence from a newer run is
@@ -221,13 +242,40 @@ Normalized availability evidence still controls the default available-only
 filter. The exact-listing operation applies the same active-track scope and
 workspace guide.
 
+Each call examines at most 500 candidates and has a ten-second scan deadline;
+`maximum_scan_seconds` can raise that deadline to thirty seconds. Native SQLite
+work is interrupted at the deadline. The default response budget is 18,000 bytes
+(`response_byte_budget`, maximum 32,000), so a requested page of 100 rows may
+contain fewer rows. `scan_stop_reason`, `elapsed_seconds`, `response_bytes` and
+`has_more` explain the result. Follow `next_cursor` even after an empty page.
+If a time-limited call returns the same cursor, increase the time budget rather
+than repeatedly issuing the same request. MCP clients that supply a progress
+token receive an initial notification and a heartbeat every two seconds.
+
+Use `location_query: "York, PA"` to match a literal, case-insensitive substring
+of the retained location. Use `text_query: "celestron"` to match the title,
+location or condition; descriptions and analyses are not searched. Both filters
+can be combined with existing availability and cached travel filters. Reads do
+not request new routes or contact providers.
+
+Rows use stable listing-identifier order. Cursors freeze retained evidence and
+are bound to the workspace, tracks and filters. Start a fresh scan when changing
+those filters, and discard listing cursors issued before this bounded index
+was introduced. This does not change review-batch cursors.
+
 Set `compact: true` on `acquire_review_batch` to receive the first byte-bounded
 page of frozen listing summaries and the lease for the complete claimed batch.
+Compact controls response formatting. Acquisition still composes and retains
+the exact evidence and revision hashes needed for review and frozen drill-down;
+it shares bounded source batches and ancestry reads rather than repeating them
+for each listing. `maximum_scan_pages` bounds source pages examined while
+looking for eligible items; increasing it can require more evidence work even
+when the returned summary page is small.
 Summaries retain only `projection_revision.aggregate_sha256` and browsing fields, while omitting
 descriptions, seller profiles, component revision hashes, field evidence, and prior scalar snapshots.
 Fetch the full frozen revision with `get_review_batch_item` before recording a review.
 Follow `batch.next_cursor` with `get_review_batch_page`, passing
-`batch_record_identifier` and the cursor. The limit defaults to five and is
+`batch_record_identifier` and the cursor. The limit defaults to ten and is
 capped at ten; byte limits can reduce it further. `total_items`, `returned_items`,
 `has_more`, and response size metadata distinguish a page from the whole batch.
 Paging does not change claims. After the frozen batch is exhausted,
@@ -235,10 +283,42 @@ Paging does not change claims. After the frozen batch is exhausted,
 It is a short durable reference to the issued batch; Carl resolves the stored
 workspace cursor when acquiring the next batch. Keep the token opaque. Legacy
 workspace cursors remain accepted, and continuation survives server restarts.
+Compact acquisition remains a summary response even when the frozen batch has
+large ancestry cursors; it never falls back to sending the full batch. Travel
+continuations also use a short durable reference to the same stored batch.
+
+Route-refresh suggestions have an independent continuation:
+`travel_refresh_listing_identifiers` follows the requested batch `page_size`, up to one hundred IDs, and
+`travel_refresh_next_cursor` pages through further candidates even when the review
+batch is empty or its regular continuation is null. Pass it as
+`acquire_review_batch.cursor`, retaining the same filters and using a new request ID.
+These are route inputs, not claimed review items. After the requested routes finish,
+start a fresh scan to see their new estimates; an old cursor retains its snapshot.
+`travel_estimate_missing_count` counts missing or expired routes among scanned
+status/price-matching candidates before review-state and claim filtering. It can
+include already-reviewed or actively claimed listings. It is neither a total
+for the workspace nor a count of eligible review items.
+
+Ready route estimates expire after seven days by default. Use
+`request_workspace_route_refresh` with a workspace ID and a new `request_identifier`
+to queue route-only work in pages of at most 100 candidates, including historical
+members of active tracks. An optional `batch_record_identifier` restricts
+membership to that frozen review batch. Current status and location evidence are
+used; available status is the default, and review dispositions or claims do not
+restrict routing. Current estimates, including settled outside-coverage results,
+are skipped unless `only_missing_or_expired` is false. Intake never calls a provider.
+Follow its `next_cursor` with a new request ID until `has_more` is false, preserving
+the workspace, batch, statuses and refresh policy. Replaying the same request
+returns its original receipt. Counts distinguish scanned candidates, status
+exclusions, current estimates, requested routes and newly created work. Wait for
+the returned work before acquiring a fresh batch.
 
 `get_workspace_listing(compact=true)` provides scalar values and a shared
 `sellers` table keyed by `seller_reference`; old/new seller changes use that
 table. Its prior scalar snapshots and repeated field evidence are omitted.
+It also includes bounded `analyses` descriptors, analysis `text`, and `analyses_truncated`, honoring
+`maximum_analyses`. Each text is limited to 8 KiB with `text_truncated` when needed;
+fetch the analysis record for its complete report. Frozen batch summaries omit analysis details.
 This exact-listing lookup returns current evidence. Compare its revision with
 the frozen batch revision before relying on its details for that review.
 For a claimed batch member, use `get_review_batch_item` with the exact
@@ -276,6 +356,8 @@ mixed content. Offsets count Unicode characters; `total_json_bytes` and `sha256`
 describe this single canonical representation. After
 retaining all fragments and reconstructing the result, acknowledge the final
 page with `get_tool_response_page(cursor=final_page.cursor, acknowledge=true)`.
+Read-only tools remain available while pages await acknowledgement. Capacity
+admission still protects new mutations, and unread responses remain retrievable.
 This returns a small receipt without repeating the fragment. Its cached result
 stays pinned until acknowledgment so a lost final response can be retried.
 Do not repeat
@@ -360,6 +442,9 @@ An agent explicitly records inspection, an optional disposition
 (`promising`, `rejected`, `waiting_for_data`, or `deferred`), and an optional
 note. Ordinary per-listing writes validate every listing and revision against
 their source batch and commit the submitted records atomically.
+For a claimed batch, supply its active `claim_token` or `claim_owner_identifier` (or both).
+The aggregate-only revision returned by compact pages is sufficient: Carl resolves the full
+revision from the stored batch and rejects a mismatched aggregate.
 
 After explicit triage, `record_workspace_bulk_review` can apply one disposition
 and note to the remaining members of a whole workspace, workset, or frozen
@@ -371,10 +456,29 @@ send thousands of revisions. Mixed Facebook/eBay selections expand their scope
 once and read evidence in bounded batches within one read snapshot, including
 gallery and analysis metadata needed for unchanged revision semantics. The write
 is all-or-none and aborts if any target
-has an active claim or receives another review before commit. Later changes to
+has another caller's active claim or receives another review before commit. Pass your active
+claim token to restrict the selection to that exact claim's active members, or an owner
+identifier to restrict it to all of that owner's active members. Worksets and snapshots
+intersect that same boundary. Omit both credentials only for an intentional whole-selection
+write. Exclusions and status/review-state filters still apply within the selected claims.
+Explicit worksets, snapshots and claim-scoped selections bound candidate work by
+their selected member count. Membership is checked across every active ancestor
+run, including histories longer than 100 runs, without enumerating unrelated
+workspace listings. Unrestricted whole-workspace writes retain the candidate
+and complete-ancestry safety limits.
+Later changes to
 status, price or other scalar fields, preview image, or gallery make the bulk
 review stale under the same workspace policy as an ordinary review, causing the
 listing to resurface.
+
+Use `revert_workspace_bulk_review` with a new `request_identifier` and the original
+bulk `operation_identifier` to retract its reviews and expose their prior state.
+`exclude_listing_identifiers` preserves source reviews for those listings; it may
+include IDs that the source operation never wrote. Original reviews remain in the
+audit history, and later reviews remain effective. Repeating the same request ID
+replays its exact receipt; repeating the reversal with a new ID reports already
+retracted records without duplicating them. Read fresh listing views or acquire a
+new batch afterward; frozen batches and old request IDs retain their original evidence.
 
 For concurrent review, `acquire_review_batch` combines batch publication with a
 per-listing lease in one SQLite writer transaction. Another agent can receive a
@@ -385,6 +489,11 @@ the owner, token, batch, listing IDs, and expiration in the same transaction as
 the review records, then releases only the submitted members. The lower-level
 unclaimed batch and direct-review paths remain application internals and are
 not exposed through MCP.
+
+Releasing an issued token owned by the caller succeeds with
+`released_listing_count: 0` when all members were already recorded, released or
+expired. This does not renew a lease or affect listings claimed by another owner.
+Unknown tokens and mismatched owners remain rejected.
 
 Acquire, renew, release, and review-recording requests carry a caller-generated
 request ID. An exact retry returns the stored response, including original

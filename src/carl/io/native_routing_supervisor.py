@@ -40,6 +40,7 @@ def main() -> int:
     worker: socket.socket | None = None
     child: subprocess.Popen[bytes] | None = None
     resident = -1
+    execution_owner = -1
     cpu: int | None = None
     selector = selectors.DefaultSelector()
     wake_read, wake_write = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -84,6 +85,8 @@ def main() -> int:
     try:
         descriptor, resident, expected_parent = (int(item) for item in sys.argv[1:4])
         idle_seconds = float(sys.argv[4])
+        if len(sys.argv) > 5:
+            execution_owner = int(sys.argv[5])
         if (
             sys.platform != "linux"
             or os.getppid() != expected_parent
@@ -91,6 +94,9 @@ def main() -> int:
         ):
             raise NativeRoutingProtocolError
         require_guard_fd(resident)
+        if execution_owner >= 0:
+            require_guard_fd(execution_owner)
+            os.set_inheritable(execution_owner, False)
         os.set_inheritable(resident, False)
         parent = socket.socket(fileno=descriptor)
         parent.setblocking(False)
@@ -130,7 +136,8 @@ def main() -> int:
                     str(resident),
                     str(os.getpid()),
                 ),
-                pass_fds=(native.fileno(), resident),
+                pass_fds=(native.fileno(), resident)
+                + (() if execution_owner < 0 else (execution_owner,)),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -217,6 +224,8 @@ def main() -> int:
             parent.close()
         if resident >= 0:
             os.close(resident)
+        if execution_owner >= 0:
+            os.close(execution_owner)
         selector.close()
         os.close(wake_read)
         os.close(wake_write)

@@ -15,6 +15,7 @@ from carl._tests.test_worker import _provenance
 from carl.core.fair_scheduling import FairDispatchPage
 from carl.core.resources import ResourceRequest
 from carl.core.scheduler_activity import SchedulerWaitObservation
+from carl.core.stages import StageClaimResult
 from carl.core.work import WorkCapability, WorkState
 from carl.core.work_dispatch import DispatchCandidate
 from carl.io.resident_sessions import ResidentSessionPool
@@ -201,7 +202,7 @@ class _Harness:
         if self.mode == "ownership_lost":
             raise LeaseLostError("ownership lost")
         if self.mode == "declined":
-            yield SimpleNamespace(execution=None)
+            yield SimpleNamespace(execution=None, result=StageClaimResult(lease=None))
             return
         for request in stage.resources:
             self.physical[request.name] = self.physical.get(request.name, 0) + request.units

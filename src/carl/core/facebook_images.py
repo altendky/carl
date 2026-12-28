@@ -2,6 +2,7 @@
 
 import hashlib
 import warnings
+from collections.abc import Iterator
 from dataclasses import dataclass
 from io import BytesIO
 from urllib.parse import parse_qs, urlsplit
@@ -204,59 +205,76 @@ def gallery_references(
     return tuple(references)
 
 
-def _best_candidate(
-    reference: GalleryImageReference,
-    exact_candidates: dict[tuple[str | None, str], tuple[SavedImageCandidate, ...]],
-    source_candidates: dict[str, tuple[SavedImageCandidate, ...]],
-) -> tuple[SavedImageCandidate, ImageReuseMatchKind] | None:
-    exact = exact_candidates.get(
-        (reference.photo_id, reference.original_url),
-        (),
-    )
-    if exact:
-        return (
-            max(
-                exact,
-                key=lambda candidate: (
-                    candidate.width * candidate.height,
-                    candidate.width,
-                    candidate.height,
-                    candidate.image_result_record_identifier,
-                ),
-            ),
-            ImageReuseMatchKind.EXACT_RENDITION,
-        )
-    if reference.declared_width is None or reference.declared_height is None:
-        return None
-    source = (
-        source_candidates.get(reference.photo_id, ())
-        if reference.photo_id is not None
-        else tuple(
-            candidate for candidates in exact_candidates.values() for candidate in candidates
-        )
-    )
-    adequate = tuple(
-        candidate
-        for candidate in source
-        if facebook_image_identity(candidate.original_url, candidate.source_photo_id)
-        == reference.rendition_identity
-        and candidate.width >= reference.declared_width
-        and candidate.height >= reference.declared_height
-    )
-    if not adequate:
-        return None
+def _candidate_rank(candidate: SavedImageCandidate) -> tuple[int, int, int, str]:
     return (
-        max(
-            adequate,
-            key=lambda candidate: (
-                candidate.width * candidate.height,
-                candidate.width,
-                candidate.height,
-                candidate.image_result_record_identifier,
-            ),
-        ),
-        ImageReuseMatchKind.SOURCE_PHOTO_ADEQUATE_DIMENSIONS,
+        candidate.width * candidate.height,
+        candidate.width,
+        candidate.height,
+        candidate.image_result_record_identifier,
     )
+
+
+class ImageReuseCandidateIndex:
+    """One ordered metadata index for planning and physical-validation fallback."""
+
+    def __init__(self, candidates: tuple[SavedImageCandidate, ...]) -> None:
+        exact: dict[tuple[str | None, str], list[SavedImageCandidate]] = {}
+        for candidate in candidates:
+            exact.setdefault((candidate.source_photo_id, candidate.original_url), []).append(
+                candidate
+            )
+        ordered_exact: dict[tuple[str | None, str], list[SavedImageCandidate]] = {}
+        self._ranked = tuple(sorted(candidates, key=_candidate_rank, reverse=True))
+        for candidate in self._ranked:
+            ordered_exact.setdefault(
+                (candidate.source_photo_id, candidate.original_url), []
+            ).append(candidate)
+        self._exact = {key: tuple(values) for key, values in ordered_exact.items()}
+        # The original NULL-photo path flattened exact groups before max().
+        # Retain that order for equal ranks, including duplicate evidence IDs.
+        self._grouped = tuple(candidate for values in exact.values() for candidate in values)
+        self._source: dict[tuple[str, ...], tuple[SavedImageCandidate, ...]] | None = None
+        self._null_source: dict[tuple[str, ...], tuple[SavedImageCandidate, ...]] | None = None
+
+    def _canonical_sources(
+        self, *, null_photo: bool
+    ) -> dict[tuple[str, ...], tuple[SavedImageCandidate, ...]]:
+        cached = self._null_source if null_photo else self._source
+        if cached is not None:
+            return cached
+        candidates = (
+            sorted(self._grouped, key=_candidate_rank, reverse=True) if null_photo else self._ranked
+        )
+        groups: dict[tuple[str, ...], list[SavedImageCandidate]] = {}
+        for candidate in candidates:
+            identity = facebook_image_identity(candidate.original_url, candidate.source_photo_id)
+            groups.setdefault(identity, []).append(candidate)
+        result = {key: tuple(values) for key, values in groups.items()}
+        if null_photo:
+            self._null_source = result
+        else:
+            self._source = result
+        return result
+
+    def choices(
+        self, reference: GalleryImageReference
+    ) -> Iterator[tuple[SavedImageCandidate, ImageReuseMatchKind]]:
+        exact_key = reference.photo_id, reference.original_url
+        for candidate in self._exact.get(exact_key, ()):
+            yield candidate, ImageReuseMatchKind.EXACT_RENDITION
+        if reference.declared_width is None or reference.declared_height is None:
+            return
+        source = self._canonical_sources(null_photo=reference.photo_id is None)
+        for candidate in source.get(reference.rendition_identity, ()):
+            if (candidate.source_photo_id, candidate.original_url) == exact_key:
+                continue
+            if reference.photo_id is not None and candidate.source_photo_id != reference.photo_id:
+                continue
+            if (
+                candidate.width >= reference.declared_width
+                and candidate.height >= reference.declared_height
+            ):
+                yield candidate, ImageReuseMatchKind.SOURCE_PHOTO_ADEQUATE_DIMENSIONS
 
 
 def image_reuse_record(match_kind: ImageReuseMatchKind) -> ImageReuseRecord:
@@ -275,25 +293,12 @@ def plan_image_followups(
 
     if maximum_images < 0:
         raise ValueError("The maximum image count cannot be negative")
-    exact_candidates_lists: dict[tuple[str | None, str], list[SavedImageCandidate]] = {}
-    source_candidates_lists: dict[str, list[SavedImageCandidate]] = {}
-    for candidate in saved_images:
-        exact_candidates_lists.setdefault(
-            (candidate.source_photo_id, candidate.original_url), []
-        ).append(candidate)
-        if candidate.source_photo_id is not None:
-            source_candidates_lists.setdefault(candidate.source_photo_id, []).append(candidate)
-    exact_candidates = {
-        key: tuple(candidates) for key, candidates in exact_candidates_lists.items()
-    }
-    source_candidates = {
-        key: tuple(candidates) for key, candidates in source_candidates_lists.items()
-    }
+    candidates = ImageReuseCandidateIndex(saved_images)
     selected: dict[tuple[str, ...], list[int]] = {}
     reuse_decisions: list[ImageReuseDecision] = []
     expired_reference_indices: list[int] = []
     for index, reference in enumerate(references):
-        reusable = _best_candidate(reference, exact_candidates, source_candidates)
+        reusable = next(candidates.choices(reference), None)
         if reusable is not None:
             candidate, match_kind = reusable
             reuse_decisions.append(

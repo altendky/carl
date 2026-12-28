@@ -99,7 +99,7 @@ class _Database:
             )
         return ()
 
-    async def work(self, identifier: str) -> dict[str, JsonValue]:
+    async def work(self, identifier: str, *, include_history: bool = True) -> dict[str, JsonValue]:
         assert identifier in {"work-1", "work-2"}
         result: dict[str, JsonValue] = {"search_run_record_identifier": "source-run-1"}
         if self.response_kind is not None:
@@ -317,7 +317,7 @@ class _ProjectionDatabase:
             return records
         return ()
 
-    async def work(self, identifier: str) -> dict[str, JsonValue]:
+    async def work(self, identifier: str, *, include_history: bool = True) -> dict[str, JsonValue]:
         definitions = {
             "work-facebook": ("facebook-run", 10),
             "work-ebay-old": ("ebay-run-old", 8),
@@ -545,8 +545,10 @@ async def test_live_failure_warning_does_not_move_listing_cursor_boundary(
     assert first.execution_warnings == ()
     original_work = _ProjectionDatabase.work
 
-    async def work(database: _ProjectionDatabase, identifier: str) -> dict[str, JsonValue]:
-        value = await original_work(database, identifier)
+    async def work(
+        database: _ProjectionDatabase, identifier: str, *, include_history: bool = True
+    ) -> dict[str, JsonValue]:
+        value = await original_work(database, identifier, include_history=include_history)
         if identifier == "work-ebay-future":
             value["state"] = "pending"
             value["latest_event_kind"] = "retry_scheduled"

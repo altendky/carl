@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from carl.core.json import decode_json, encode_json
+from carl.core.json import decode_json, encode_json, snapshot_json
 from carl.core.models import Domain, Header, Namespace, StorageBackend
 from carl.io.sqlite import DATABASE_SCHEMA
 
@@ -17,6 +17,20 @@ def test_json_boundary_round_trips_without_ascii_escaping() -> None:
 def test_json_boundary_rejects_non_json_values(value: object) -> None:
     with pytest.raises(ValidationError):
         encode_json(value)
+    with pytest.raises(ValidationError):
+        snapshot_json(value)
+
+
+def test_json_snapshot_detaches_nested_aliases_and_preserves_serialization() -> None:
+    shared = [{"label": "café", "values": [1, None, True]}]
+    original = {"a": shared, "b": shared}
+    snapshot, encoded = snapshot_json(original)
+    assert encoded == encode_json(original)
+    assert snapshot == original and snapshot is not original
+    assert snapshot["a"] is not shared and snapshot["a"] is not snapshot["b"]
+    assert snapshot["a"][0] is not shared[0]
+    shared[0]["values"] = [99]
+    assert snapshot == decode_json(encoded)
 
 
 def test_header_uses_typed_latin1_serialization() -> None:
@@ -36,5 +50,5 @@ def test_schema_identity_uses_typed_segments_and_serializes_strings() -> None:
         "namespace": "carl",
         "domain": "storage",
         "backend": "sqlite",
-        "version": 24,
+        "version": 30,
     }

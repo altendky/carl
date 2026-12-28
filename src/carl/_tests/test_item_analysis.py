@@ -3,10 +3,12 @@
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from inspect import signature
 from itertools import count
 from pathlib import Path
+from threading import Event, Thread
 from time import perf_counter_ns, time_ns
 
 import anyio
@@ -61,6 +63,7 @@ from carl.io.httpx import DirectHttpxAcquirer
 from carl.io.sqlite import Database
 from carl.io.worker import WorkerRuntimeServices, execute_lease
 from carl.review import ReviewApplication
+from carl.work_runtime import managed_worker_pool
 
 
 def _provenance() -> CodeProvenance:
@@ -1069,12 +1072,54 @@ def test_cli_plans_evidence_and_skips_completed(
             )
 
     anyio.run(seed, backend="trio")
-    analyze_items(
-        "123",
-        product_guide=ProductGuideKind.TELESCOPE,
-        database=path,
-        claude_executable=str(binary),
-    )
+
+    @contextmanager
+    def external_worker() -> Iterator[None]:
+        """A separate worker lifetime owns execution; the CLI only submits/waits."""
+
+        ready, stop = Event(), Event()
+        errors: list[BaseException] = []
+
+        async def serve() -> None:
+            async with (
+                Database.managed(path) as database,
+                managed_worker_pool(
+                    database,
+                    Path(__file__).resolve().parents[3],
+                    claude=ClaudeCli(str(binary)),
+                ),
+            ):
+                ready.set()
+                while not stop.is_set():
+                    await anyio.sleep(0.01)
+
+        def run() -> None:
+            try:
+                anyio.run(serve, backend="trio")
+            except BaseException as error:
+                errors.append(error)
+                ready.set()
+
+        thread = Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            assert ready.wait(10), "Private execution worker did not start"
+            if errors:
+                raise errors[0]
+            yield
+        finally:
+            stop.set()
+            thread.join(20)
+            assert not thread.is_alive(), "Private execution worker did not stop"
+            if errors:
+                raise errors[0]
+
+    with external_worker():
+        analyze_items(
+            "123",
+            product_guide=ProductGuideKind.TELESCOPE,
+            database=path,
+        )
     first = json.loads(capsys.readouterr().out)
     assert first["completed"] == 1
     assert first["resumed"] == 0
@@ -1086,7 +1131,13 @@ def test_cli_plans_evidence_and_skips_completed(
             "ON work.id=stage.work_item_id WHERE stage.state='completed' "
             "AND work.kind_parts_json=?",
             (json.dumps(list(ANALYZE_ITEM_WORK_KIND), separators=(",", ":")),),
-        ).fetchone() == (3,)
+        ).fetchone() == (0,)
+        assert connection.execute(
+            "SELECT count(*) FROM logical_executions AS execution JOIN work_items AS work "
+            "ON work.id=execution.work_item_id WHERE execution.state='completed' "
+            "AND work.kind_parts_json=?",
+            (json.dumps(list(ANALYZE_ITEM_WORK_KIND), separators=(",", ":")),),
+        ).fetchone() == (1,)
 
     async def verify_evidence_graph() -> None:
         async with Database.managed(path) as database:
@@ -1128,7 +1179,6 @@ def test_cli_plans_evidence_and_skips_completed(
         "123",
         product_guide=ProductGuideKind.TELESCOPE,
         database=path,
-        claude_executable=str(binary),
     )
     second = json.loads(capsys.readouterr().out)
     assert second["selected"] == 0

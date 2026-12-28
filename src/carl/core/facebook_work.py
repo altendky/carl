@@ -67,7 +67,8 @@ COLLECT_ITEM_PAYLOAD_SCHEMA_VERSION = 1
 EXTRACT_ITEM_PAYLOAD_SCHEMA_VERSION = 1
 LEGACY_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION = 1
 PREVIOUS_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION = 2
-COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION = 3
+SERIAL_COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION = 3
+COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION = 4
 
 SEARCH_TRANSPORT_MAXIMUM_ATTEMPTS = 6
 RETRYABLE_SEARCH_SESSION_FAILURE_CODES = frozenset(
@@ -551,6 +552,8 @@ class CreateSearchResult(StrictModel):
 def is_transient_search_failure(error: JsonValue) -> bool:
     """Return whether an operator may safely retry a terminal search failure."""
 
+    if isinstance(error, dict) and error.get("kind") == "parallel_search_lane_failed":
+        error = error.get("error")
     if not isinstance(error, dict):
         return False
     if error.get("kind") == "search_pagination_rate_limited":
@@ -578,6 +581,10 @@ def is_transient_search_failure(error: JsonValue) -> bool:
 def retryable_search_failure(error: JsonValue, *, attempt: int) -> bool:
     """Return whether a terminal search failure can resume under the current policy."""
 
+    if isinstance(error, dict) and error.get("kind") == "parallel_search_lane_failed":
+        # Each lane has already applied its own bounded retry policy. Restarting
+        # the parent automatically would replenish an exhausted bucket's budget.
+        return False
     if isinstance(error, dict) and error.get("response_kind") in {"bot_challenge", "login_page"}:
         response_attempt = error.get("challenge_attempt", attempt)
         return (

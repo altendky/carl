@@ -78,6 +78,15 @@ Facebook acquisition requires explicit price buckets (`overlapping_price_partiti
 width, and a maximum price. Cursor pagination is disabled. Historical cursor searches remain
 readable, but their tracks must be revised to price buckets before another refresh or retry.
 Each bucket collects its first page; saturated buckets indicate incomplete coverage.
+On newly parsed pages, known numeric prices outside the requested bucket and explicit currency
+mismatches are excluded from accepted results while their raw evidence is retained. Unknown prices and
+currencies stay flagged as unknown. Reducing a track's price cap preserves earlier search history;
+workspace membership can therefore include listings retained under an earlier, wider range.
+New searches use up to four concurrent session-owning lanes, sharing the worker's HTTP
+capacity with listing details. Completed buckets feed refresh details incrementally;
+final comparisons wait for the search to finish. Search-wide limits apply to the accepted
+bucket sequence. Already admitted requests can finish after a limit is reached; their raw
+responses remain retained, and buckets beyond the stopping point are excluded from results.
 
 Overlapping requests can share acquisition work, and follow-ups reuse usable retained item pages
 and validated matching images. This is evidence reuse, not remote unchanged-page detection. An
@@ -110,13 +119,15 @@ The processes have separate roles:
 | `uv run --locked carl monitor` | Displays activity without processing the queue. |
 | `uv run --locked carl monitor --work` | Runs workers and displays activity in the same process. |
 
-Normally, keep one worker process running and let the MCP client launch its server separately.
+Keep one worker process running and let the MCP client launch its server separately.
 Both must use the same evidence database and per-user configuration. Multiple MCP connections do
 not create additional worker pools. A queued work ID acknowledges a request, not completion; inspect
 root and child outcomes before treating collection or analysis as successful.
 
-Workers lease persisted work, apply scheduling constraints, and retain checkpoints and attempt
-history. Temporary failures have bounded retries; detected Internet outages pause acquisition
+One worker owns execution for each database, enforced by a local file lock. MCP and CLI submit
+durable requests to the same SQLite file. The worker schedules phases and accounts for resources
+in memory; short transactions retain attempts, request authorizations, paid responses, checkpoints,
+and terminal outcomes. Temporary failures have bounded retries; detected Internet outages pause acquisition
 without consuming outage retry budgets. Retained reads remain useful without a worker. Recovering
 terminal work is explicit, and downstream recovery can reuse a completed search rather than rerun it.
 

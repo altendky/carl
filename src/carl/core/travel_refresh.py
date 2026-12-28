@@ -45,7 +45,9 @@ def travel_destination_identity(destination: TravelDestination) -> str:
 class TravelRefreshPayload(StrictModel):
     request: RequestListingRouteRefresh
     destination: TravelDestination
-    origin_identity: str = Field(min_length=1)
+    # Request clients leave origin resolution to the execution worker. Retained
+    # requests with an explicit identity keep their original origin fence.
+    origin_identity: str | None = Field(default=None, min_length=1)
     destination_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     source_record_identifiers: tuple[str, ...] = ()
 
@@ -103,6 +105,10 @@ def refresh_listing_route_work(
 
 
 class TravelRefreshService(Protocol):
+    async def origin_identity(self) -> str:
+        """Resolve the effective origin inside the execution worker."""
+        ...
+
     async def refresh_many(
         self, destinations: Sequence[TravelDestination], *, expected_origin_identity: str
     ) -> tuple[TravelEstimate, ...]:

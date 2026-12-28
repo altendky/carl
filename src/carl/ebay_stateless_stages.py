@@ -105,7 +105,7 @@ def _initial(kind: tuple[str, ...]) -> Callable[[WorkDefinition, str, str], Stag
             identifier=identifier,
             operation_identifier=operation,
             kind=kind,
-            resources=(ResourceRequest(name="cpu"),),
+            resources=() if kind == _DESCRIPTION_PREPARE else (ResourceRequest(name="cpu"),),
         )
 
     return initial
@@ -513,6 +513,7 @@ def build_ebay_stateless_stage_registry(
                 capability=WorkCapability(kind=kind, payload_schema_version=1),
                 component=sources[kind].component,
                 initial_stage=_initial(initial),
+                initial_resources=() if initial == _DESCRIPTION_PREPARE else None,
             )
             for kind, initial in (
                 (COLLECT_EBAY_IMAGE_WORK_KIND, _IMAGE_PREPARE),

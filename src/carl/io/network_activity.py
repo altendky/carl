@@ -8,6 +8,7 @@ from time import time_ns
 
 import anyio
 
+from carl.core.executions import LogicalNetworkAdmission
 from carl.core.facebook_search_retry import FACEBOOK_SEARCH_NETWORK_ACTIVITY_KINDS
 from carl.core.marketplace_images import MARKETPLACE_IMAGE_SCOPE
 from carl.core.models import JsonValue
@@ -90,7 +91,8 @@ def _failure_result(error: BaseException) -> dict[str, JsonValue]:
 
 
 async def acquire_for_network_activity(
-    acquisition: Awaitable[Acquisition], admission: NetworkActivityAdmission
+    acquisition: Awaitable[Acquisition],
+    admission: NetworkActivityAdmission | LogicalNetworkAdmission,
 ) -> Acquisition:
     """Link acquisition evidence, including failures without any HTTP response."""
 
