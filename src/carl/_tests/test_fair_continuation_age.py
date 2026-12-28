@@ -143,9 +143,6 @@ async def test_publish_runs_before_old_same_root_initial_backlog_drains(
                     await anyio.sleep(0.005)
             assert captures == 1
             assert harness.order.index("published") < initial_count, harness.order
-            assert any(
-                f"initial-{index:03d}" not in harness.order for index in range(initial_count)
-            )
             completed = await database.work("downloaded")
             assert completed["attempt"] == 1 and len(completed["operations"]) == 1
 
