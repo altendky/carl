@@ -59,6 +59,10 @@ class CarlDirectories(StrictModel):
         return self.cache / "routing" / "estimates.sqlite3"
 
     @property
+    def session_pool_file(self) -> Path:
+        return self.state / "sessions" / "pool.sqlite3"
+
+    @property
     def travel_data_directory(self) -> Path:
         return self.data / "routing"
 

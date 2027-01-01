@@ -1662,6 +1662,85 @@ def analyze_items(
 
 
 @app.command
+def direct_search(
+    marketplace: str,
+    query: str,
+    *,
+    cookies: Path | None = None,
+    network_route: str = "carl",
+    stack: str = "ebay_anonymous",
+    facebook_location: str = "103966822975104",
+    radius: int = 40,
+    maximum_attempts: int = 3,
+    in_memory: bool = False,
+) -> None:
+    """Run one live search over pooled Decodo sessions, without evidence database writes.
+
+    Working sessions are shared between commands and reused. A refused session is
+    replaced before the next attempt.
+
+    Args:
+        cookies: Browser cookies to start new sessions with. These sessions are kept
+            separate from anonymous ones.
+        maximum_attempts: Searches to send before giving up.
+        in_memory: Use a private pool that is discarded afterwards.
+    """
+
+    from carl.io.direct_search import (
+        load_cookie_snapshot,
+        run_direct_amazon_search,
+        run_direct_ebay_search,
+        run_direct_facebook_search,
+        run_direct_reverb_search,
+    )
+
+    async def perform() -> dict[str, JsonValue]:
+        cookie_list = [] if cookies is None else load_cookie_snapshot(cookies)
+        network_path = ("decodo", "personal", network_route)
+        if marketplace == "ebay":
+            return await run_direct_ebay_search(
+                query=query,
+                cookies=cookie_list,
+                network_path=network_path,
+                maximum_attempts=maximum_attempts,
+                in_memory=in_memory,
+                stack_identifier=stack,
+            )
+        if marketplace == "facebook":
+            return await run_direct_facebook_search(
+                query=query,
+                cookies=cookie_list,
+                network_path=network_path,
+                maximum_attempts=maximum_attempts,
+                in_memory=in_memory,
+                location_identifier=facebook_location,
+                radius_miles=radius,
+            )
+        if marketplace == "amazon":
+            return await run_direct_amazon_search(
+                query=query,
+                cookies=cookie_list,
+                network_path=network_path,
+                maximum_attempts=maximum_attempts,
+                in_memory=in_memory,
+                stack_identifier=stack,
+            )
+        if marketplace == "reverb":
+            return await run_direct_reverb_search(
+                query=query,
+                cookies=cookie_list,
+                network_path=network_path,
+                maximum_attempts=maximum_attempts,
+                in_memory=in_memory,
+                stack_identifier=stack,
+            )
+        raise ValueError("marketplace must be 'ebay', 'facebook', 'amazon', or 'reverb'")
+
+    result = anyio.run(perform, backend="trio")
+    _print_json(result)
+
+
+@app.command
 def ebay_search(
     query: str,
     *,

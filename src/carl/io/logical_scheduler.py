@@ -25,6 +25,10 @@ from carl.core.json import encode_json
 from carl.core.resources import ResourceRequest
 from carl.io.fair_offer import lane_for
 
+# Marks a phase whose requests are limited by the network session pool. It bounds how many
+# phases may queue there, and replaces the HTTP capacity that would limit them twice.
+SESSION_POOL_RESOURCE = "session_pool"
+
 
 @dataclass(frozen=True, slots=True)
 class LogicalTask:
@@ -127,6 +131,12 @@ class LogicalScheduler:
         }
         self._idle.set()
 
+    @staticmethod
+    def _counted(resources: tuple[ResourceRequest, ...]) -> tuple[ResourceRequest, ...]:
+        if all(request.name != SESSION_POOL_RESOURCE for request in resources):
+            return resources
+        return tuple(request for request in resources if request.name != "http")
+
     @property
     def occupied(self) -> dict[str, int]:
         return dict(self._occupied)
@@ -222,7 +232,7 @@ class LogicalScheduler:
         if len(names) != len(set(names)) or any(
             request.name not in self.unmetered_resources
             and request.units > self.capacities.get(request.name, 0)
-            for request in task.resources
+            for request in self._counted(task.resources)
         ):
             raise ValueError("A logical phase requires an unavailable resource vector")
         if self._idle.is_set():
@@ -337,7 +347,7 @@ class LogicalScheduler:
                         or request.name in self.unmetered_resources
                         or self._occupied.get(request.name, 0) + request.units
                         <= self.capacities[request.name]
-                        for request in task.resources
+                        for request in self._counted(task.resources)
                     )
                 ),
                 key=lambda task: self._order(task, lane, now),
@@ -377,7 +387,7 @@ class LogicalScheduler:
                     request.name in self.unmetered_resources
                     or self._occupied.get(request.name, 0) + request.units
                     <= self.capacities[request.name]
-                    for request in task.resources
+                    for request in self._counted(task.resources)
                 ):
                     return task
         return None
@@ -416,7 +426,7 @@ class LogicalScheduler:
         if running.released:
             return
         running.released = True
-        for request in running.task.resources:
+        for request in self._counted(running.task.resources):
             self._occupied[request.name] -= request.units
             if self._occupied[request.name] == 0:
                 del self._occupied[request.name]
@@ -441,7 +451,7 @@ class LogicalScheduler:
                 _ = self._ready.pop(task.identifier)
                 scope = anyio.CancelScope()
                 self._running[task.identifier] = _Running(task, scope)
-                for request in task.resources:
+                for request in self._counted(task.resources):
                     self._occupied[request.name] = (
                         self._occupied.get(request.name, 0) + request.units
                     )
