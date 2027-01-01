@@ -38,6 +38,7 @@ from carl.core.composed_projection import (
     bounded_refresh_ancestry,
     canonical_facebook_listing_url,
     classify_search_comparison_coverage,
+    classify_search_run_coverage,
     compose_search_membership,
     composed_listing_cursor_scope_sha256,
     composed_listing_matches_filters,
@@ -487,6 +488,27 @@ def test_search_coverage_is_derived(
         classify_search_comparison_coverage(reason, successfully_completed=False)
         is SearchComparisonCoverage.INCOMPLETE
     )
+
+
+def test_saturated_or_partial_partition_runs_are_not_complete() -> None:
+    exhausted = SearchStoppingReason.PRICE_PARTITIONS_EXHAUSTED
+    assert (
+        classify_search_comparison_coverage(exhausted, coverage_complete=True)
+        is SearchComparisonCoverage.COMPLETE
+    )
+    # Every partition was visited, but saturated partitions were read only in part.
+    assert (
+        classify_search_comparison_coverage(exhausted, coverage_complete=False)
+        is SearchComparisonCoverage.BOUNDED
+    )
+    assert (
+        classify_search_comparison_coverage(exhausted, partial_failure=True)
+        is SearchComparisonCoverage.INCOMPLETE
+    )
+    saturated = _run("saturated", 1, None, reason=exhausted).model_copy(
+        update={"coverage_complete": False}
+    )
+    assert classify_search_run_coverage(saturated) is SearchComparisonCoverage.BOUNDED
 
 
 def _run(
