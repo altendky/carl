@@ -6,8 +6,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
+import apsw
 import pytest
 
 from carl.core.json import encode_json
@@ -85,20 +86,21 @@ def _seed(connection: Connection, *, history: int = 0) -> None:
 
 
 async def _measure(database: Database) -> tuple[dict[tuple[str | None, str], tuple[str, ...]], int]:
-    ticks = 0
+    steps = 0
 
-    def count() -> bool:
-        nonlocal ticks
-        ticks += 1
-        return False
+    def profile(event: dict[str, object]) -> None:
+        nonlocal steps
+        status = cast(dict[str, int], event["stmt_status"])
+        steps += status["SQLITE_STMTSTATUS_VM_STEP"]
 
     async with database._connections.reader() as connection:
-        await connection.set_progress_handler(count, nsteps=100, id="pending-image-cost")
+        await connection.trace_v2(apsw.SQLITE_TRACE_PROFILE, profile, id="pending-image-cost")
         try:
             values = await database.pending_facebook_image_extractions()
         finally:
-            await connection.set_progress_handler(None, id="pending-image-cost")
-    return values, ticks * 100
+            await connection.trace_v2(0, None, id="pending-image-cost")
+    assert steps > 0
+    return values, steps
 
 
 async def test_pending_lookup_preserves_keys_order_and_ignores_archived_history(

@@ -3,9 +3,9 @@
 lockfile_version = 2
 
 [[tools."cargo:lychee"]]
-version = "0.24.2"
+version = "0.25.0"
 backend = "cargo:lychee"
-specifiers = ["0.24.2"]
+specifiers = ["0.25.0"]
 
 [[tools."pipx:pre-commit"]]
 version = "4.7.0"
