@@ -688,6 +688,56 @@ class RecordListingReviewsResult(StrictModel):
     records: tuple[ListingReviewRecord, ...] = Field(max_length=100)
 
 
+class ListingReviewReceipt(StrictModel):
+    """Acknowledges one recorded review without its stored scalar snapshot."""
+
+    record_identifier: str = Field(min_length=1)
+    listing_identifier: str = Field(pattern=LISTING_IDENTIFIER_PATTERN)
+    inspected: bool
+    disposition: ReviewDisposition | None
+    aggregate_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    recorded_at_utc: str
+
+
+class RecordListingReviewsReceipt(StrictModel):
+    """Compact acknowledgement; include_records=true adds full stored records."""
+
+    workspace_record_identifier: str = Field(min_length=1)
+    batch_record_identifier: str | None = Field(default=None, min_length=1)
+    records: tuple[ListingReviewReceipt, ...] = Field(max_length=100)
+    stored_records: tuple[ListingReviewRecord, ...] | None = Field(
+        default=None,
+        max_length=100,
+        exclude_if=lambda value: value is None,
+        description="Full stored records, present only with include_records=true.",
+    )
+
+
+def listing_review_receipt(
+    result: RecordListingReviewsResult,
+    *,
+    workspace_record_identifier: str,
+    batch_record_identifier: str | None,
+    include_records: bool = False,
+) -> RecordListingReviewsReceipt:
+    return RecordListingReviewsReceipt(
+        workspace_record_identifier=workspace_record_identifier,
+        batch_record_identifier=batch_record_identifier,
+        stored_records=result.records if include_records else None,
+        records=tuple(
+            ListingReviewReceipt(
+                record_identifier=record.record_identifier,
+                listing_identifier=record.listing_identifier,
+                inspected=record.inspected,
+                disposition=record.disposition,
+                aggregate_sha256=record.projection_revision.aggregate_sha256,
+                recorded_at_utc=record.recorded_at_utc,
+            )
+            for record in result.records
+        ),
+    )
+
+
 class WorkspaceBulkReviewSelection(StrictModel):
     kind: Literal["workspace"] = "workspace"
 
