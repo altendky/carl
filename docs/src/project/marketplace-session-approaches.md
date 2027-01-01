@@ -6,10 +6,10 @@ This page is the practical map of ways to run marketplace searches against
 protected targets (mainly eBay's Akamai front end), how exit identity is named so a
 session can be re-dialed, and what we observed from each approach. It complements:
 
-- [Search session and anti-bot reference evidence](search-session-reference.md):
+- `search-session-reference.md` (search session and anti-bot reference evidence):
   dated measurements, response forms, TLS/header fingerprints, and SHA-256 of
   local evidence files.
-- [Network session pool design](session-pool-design.md): the pool implementation
+- `session-pool-design.md` (network session pool design): the pool implementation
   (steps 1–4 landed: `carl direct-search` and eBay worker stages use the pool).
 - [Setup and everyday usage](setup-and-usage.md): configured Decodo routes and
   credentials.
@@ -112,7 +112,7 @@ Operational rules from live testing:
 - What it is: disposable Chrome on a private Xvfb display, extension loaded via
   `xdotool` clicks on `chrome://extensions` Load unpacked, visits driven by
   `xdotool` URL bar input. Debug and extension details are in
-  [the search session reference](search-session-reference.md).
+  `search-session-reference.md`.
 - Known deviations from natural desktop Chrome:
   - Xvfb has no hardware GPU → software WebGL renderer and fixed `1600x1000`
     virtual screen geometry.
@@ -196,7 +196,7 @@ Operational rules from live testing:
   their whole lifetime; a lease can switch channels between sequences while
   sequences keep one channel. Shared SQLite state lets multiple Carl processes
   share exit/channel knowledge. See
-  [network session pool design](session-pool-design.md).
+  `session-pool-design.md`.
 - Exit screening (`src/carl/io/session_screening.py`): `homepage_setup` visits the
   site's homepage on a new channel before sending caller traffic.
   - Key rule matching the human observation above: **eBay often refuses a
