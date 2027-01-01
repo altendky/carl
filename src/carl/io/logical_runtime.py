@@ -420,10 +420,7 @@ class LogicalRuntime:
         prefill = max(
             16,
             self.scheduler.metadata_count
-            + sum(
-                self.scheduler.capacities.get(name, 0)
-                for name in ("cpu", "http", "analysis", SESSION_POOL_RESOURCE)
-            ),
+            + sum(self.scheduler.capacities.get(name, 0) for name in ("cpu", "http", "analysis")),
         )
         represented = tuple(
             (lane_for(task.resources), task.scheduling)
