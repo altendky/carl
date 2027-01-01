@@ -716,14 +716,14 @@ async def test_mcp_tool_discovery_and_empty_guide_listing(tmp_path: Path) -> Non
             assert capability_versions[("carl", "facebook", "search_run_membership")] == 1
             assert capability_versions[("carl", "facebook", "analysis_batch")] == 6
             assert capability_versions[("carl", "review", "provenance_summary")] == 1
-            assert capability_versions[("carl", "mcp", "instructions")] == 74
+            assert capability_versions[("carl", "mcp", "instructions")] == 75
             assert capability_versions[("carl", "facebook", "price_partition_search_only")] == 1
             assert capability_versions[("carl", "facebook", "analysis_timeout_retry")] == 1
             assert capability_versions[("carl", "mcp", "tool_contracts")] == 57
             assert capability_versions[("carl", "mcp", "response_pages")] == 4
             assert capability_versions[("carl", "marketplace", "search_pipeline")] == 1
             assert capability_versions[("carl", "review", "workspace_work")] == 4
-            assert capability_versions[("carl", "review", "composed_projection")] == 9
+            assert capability_versions[("carl", "review", "composed_projection")] == 10
             assert capability_versions[("carl", "review", "workspace")] == 12
             assert capability_versions[("carl", "review", "workspace_bulk_review")] == 6
             assert capability_versions[("carl", "travel", "workspace_route_refresh")] == 2

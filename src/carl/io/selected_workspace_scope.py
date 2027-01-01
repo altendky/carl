@@ -12,7 +12,7 @@ from carl.core.composed_projection import (
     SearchMembershipOccurrenceCandidate,
     SearchMembershipProjection,
     SearchRunCandidate,
-    classify_search_comparison_coverage,
+    classify_search_run_coverage,
 )
 from carl.core.json import encode_json
 from carl.io.sqlite import Database, _facebook_search_publication_event, _integer
@@ -207,7 +207,7 @@ async def selected_facebook_memberships(
         runs[0][0], as_of_completion_sequence=as_of
     )
     descriptors: dict[str, SearchRunCandidate] = {selected_run.record_identifier: selected_run}
-    coverage = classify_search_comparison_coverage(selected_run.stopping_reason)
+    coverage = classify_search_run_coverage(selected_run)
     multiple_lineages = len(roots) > 1
     result: dict[str, SearchMembershipProjection] = {}
     for identifier, retained in occurrences.items():

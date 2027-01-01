@@ -13,7 +13,12 @@ from carl import ebay_refresh_workers, facebook_refresh_workers
 from carl._tests.test_composed_projection import _occurrence, _run
 from carl._tests.test_ebay_item_workers import _enqueue, _identifiers, _run_next
 from carl.core.components import Component, ComponentId
-from carl.core.composed_projection import bounded_refresh_ancestry, compose_search_membership
+from carl.core.composed_projection import (
+    SearchComparisonCoverage,
+    bounded_refresh_ancestry,
+    classify_search_run_coverage,
+    compose_search_membership,
+)
 from carl.core.ebay import EbaySearchRequest
 from carl.core.ebay_refresh import RefreshEbaySearchPayload
 from carl.core.facebook import FacebookItemResponseKind
@@ -129,7 +134,9 @@ class _Database:
                 listing_id=identifier,
                 acquisition_record_identifier=f"acquisition-{identifier}",
                 observation_record_identifier=f"observation-{identifier}",
-                response_classification=FacebookItemResponseKind.LISTING_UNAVAILABLE,
+                # A listing in the new search over an unavailable page is read
+                # again; a full page is reused.
+                response_classification=FacebookItemResponseKind.FULL_LISTING,
                 acquisition_completion_sequence=1,
                 extraction_completion_sequence=1,
             )
@@ -340,3 +347,98 @@ async def test_database_run_scope_retains_cross_version_membership(
         assert reappeared.first_seen_search_run_record_identifier == original.record_identifier
         assert reappeared.last_seen_search_run_record_identifier == revised.record_identifier
         assert reappeared.absence_comparison_valid
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("extra", "coverage_complete", "partial_failure", "coverage"),
+    [
+        ({}, None, False, SearchComparisonCoverage.COMPLETE),
+        ({"search_coverage": {"complete": True}}, True, False, SearchComparisonCoverage.COMPLETE),
+        (
+            {"search_coverage": {"complete": False}},
+            False,
+            False,
+            SearchComparisonCoverage.BOUNDED,
+        ),
+        # Serial and older runs record only the cut-off price partitions.
+        (
+            {"traversal": {"stopping_reason": "no_next_page", "saturated_partition_ordinals": [2]}},
+            False,
+            False,
+            SearchComparisonCoverage.BOUNDED,
+        ),
+        ({"partial_failure": None}, None, False, SearchComparisonCoverage.COMPLETE),
+        (
+            {"partial_failure": {"kind": "parallel_search_lane_failed"}},
+            None,
+            True,
+            SearchComparisonCoverage.INCOMPLETE,
+        ),
+    ],
+)
+async def test_database_run_reads_search_coverage(
+    tmp_path: Path,
+    extra: dict[str, JsonValue],
+    coverage_complete: bool | None,
+    partial_failure: bool,
+    coverage: SearchComparisonCoverage,
+) -> None:
+    async def collect(payload: CollectSearchPayload, context: AttemptContext) -> CompletedWork:
+        identifier = f"run-{context.work_item_identifier}"
+        return CompletedWork(
+            records=(
+                RecordDraft(
+                    identifier=identifier,
+                    kind=("carl", "facebook", "search_run"),
+                    schema_version=1,
+                    value={
+                        "search_run_identifier": f"internal-{identifier}",
+                        "request": payload.request.model_dump(mode="json"),
+                        "traversal": {"stopping_reason": "no_next_page"},
+                        **extra,
+                    },
+                ),
+            ),
+            outputs=(NamedOutput(name=("search_run",), object_identifier=identifier),),
+            result={"search_run_record_identifier": identifier},
+        )
+
+    registry = WorkHandlerRegistry(
+        (
+            TypedWorkHandler(
+                capability=WorkCapability(
+                    kind=COLLECT_SEARCH_WORK_KIND,
+                    payload_schema_version=COLLECT_SEARCH_PAYLOAD_SCHEMA_VERSION,
+                ),
+                component=Component(ComponentId(("test", "scope", "coverage")), 1, collect),
+                payload_type=CollectSearchPayload,
+                handler=collect,
+            ),
+        )
+    )
+    identifiers = _identifiers()
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        await _enqueue(
+            database,
+            collect_search_work(
+                identifier="search",
+                payload=CollectSearchPayload.model_validate(
+                    {
+                        "request": _facebook_request("3000"),
+                        "traversal": {"maximum_pages": 1},
+                        "routing": ("decodo", "personal", "datacenter"),
+                    }
+                ),
+                not_before_utc_ns=0,
+            ),
+            identifiers,
+        )
+        await _run_next(database, registry, identifiers, COLLECT_SEARCH_WORK_KIND)
+        run = await database.facebook_projection_search_run(
+            "run-search", as_of_completion_sequence=await database.current_completion_boundary()
+        )
+
+    assert run.coverage_complete is coverage_complete
+    assert run.partial_failure is partial_failure
+    assert classify_search_run_coverage(run) is coverage

@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from carl.core.models import JsonStringEnumeration, JsonValue, StrictModel
 
@@ -149,8 +149,16 @@ def classify_item_response(
 
     if "/checkpoint/" in normalized_path:
         return result(FacebookItemResponseKind.BOT_CHALLENGE, "challenge_marker")
+    query = parse_qs(parsed_url.query)
+    if "/login" in normalized_path and query.get("next") == ["/marketplace/"]:
+        # An anonymous item request for a sold or deleted listing redirects to
+        # the Marketplace home, which requires login; a login wall for a live
+        # listing keeps the item path in next.
+        return result(FacebookItemResponseKind.LISTING_UNAVAILABLE, "marketplace_home_redirect")
     if "/login" in normalized_path:
         return result(FacebookItemResponseKind.LOGIN_PAGE, "login_marker")
+    if normalized_path.startswith("/marketplace/") and query.get("unavailable_product") == ["1"]:
+        return result(FacebookItemResponseKind.LISTING_UNAVAILABLE, "unavailable_product_redirect")
 
     marketplace_payload = False
     requested_object_with_title = False

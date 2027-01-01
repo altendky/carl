@@ -23,6 +23,7 @@ from carl.core.http import RequestPlan
 from carl.core.json import encode_json
 from carl.core.models import CodeProvenance, NamedOutput, RecordDraft
 from carl.core.work import (
+    EnqueueResult,
     SchedulingScope,
     SchedulingScopeKind,
     WorkCapability,
@@ -398,11 +399,38 @@ async def test_request_search_refresh_inherits_request_and_accepts_strategy_over
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("partial_search", (False, True))
+@pytest.mark.parametrize(
+    ("scenario", "stopping_reason"),
+    (
+        ("absent_unavailable", "no_next_page"),
+        ("absent_full", "no_next_page"),
+        ("absent_full", "rate_limited"),
+        ("present_unavailable", "no_next_page"),
+    ),
+)
 async def test_item_phase_reuses_successful_pages_without_decodo_work(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     partial_search: bool,
+    scenario: str,
+    stopping_reason: str,
 ) -> None:
+    # A retained full page cannot show that a listing missing from a refresh
+    # that ran its course is gone, and a retained unavailable page cannot
+    # outweigh the listing being back in search; only those are read again.
+    unavailable_listings = {
+        "absent_unavailable": {"1"},
+        "absent_full": set[str](),
+        "present_unavailable": {"1", "2"},
+    }[scenario]
+    reread: tuple[str, str] | None = (
+        ("2", "reappeared_in_search")
+        if scenario == "present_unavailable"
+        else ("1", "absent_from_refresh")
+        if scenario == "absent_full" and not partial_search and stopping_reason == "no_next_page"
+        else None
+    )
+    rereads_absent = reread is not None
     base_identifier = "base-search-run"
     refreshed_identifier = "refreshed-search-run"
     search_record: dict[str, Any] = {
@@ -436,6 +464,7 @@ async def test_item_phase_reuses_successful_pages_without_decodo_work(
         "traversal": {
             **search_record["traversal"],
             "unique_listing_identifiers": ["2", "3"],
+            "stopping_reason": stopping_reason,
         },
     }
     if partial_search:
@@ -519,7 +548,7 @@ async def test_item_phase_reuses_successful_pages_without_decodo_work(
                     observation_record_identifier=f"observation-{listing_identifier}",
                     response_classification=(
                         FacebookItemResponseKind.LISTING_UNAVAILABLE
-                        if listing_identifier == "1"
+                        if listing_identifier in unavailable_listings
                         else FacebookItemResponseKind.FULL_LISTING
                     ),
                     acquisition_completion_sequence=index,
@@ -533,11 +562,45 @@ async def test_item_phase_reuses_successful_pages_without_decodo_work(
             "successful_facebook_item_page_results",
             successful_results,
         )
-        monkeypatch.setattr(
-            facebook_refresh_workers,
-            "brave_navigation_headers",
-            lambda: pytest.fail("reused item pages must not prepare a Decodo request"),
-        )
+        enqueued: list[tuple[WorkDefinition, WorkRequester]] = []
+        if rereads_absent:
+
+            async def activate_page_policy(*_arguments: object) -> None:
+                return None
+
+            monkeypatch.setattr(
+                facebook_refresh_workers, "_activate_page_policy", activate_page_policy
+            )
+            monkeypatch.setattr(facebook_refresh_workers, "brave_navigation_headers", lambda: ())
+
+            async def enqueue_work(
+                _database: Database,
+                definition: WorkDefinition,
+                requester: WorkRequester,
+                **_keywords: object,
+            ) -> EnqueueResult:
+                enqueued.append((definition, requester))
+                return EnqueueResult(
+                    work_item_identifier=definition.identifier, created=True, eligible_at_utc_ns=0
+                )
+
+            async def work_progress(
+                _database: Database, work_identifiers: tuple[str, ...]
+            ) -> tuple[dict[str, Any], ...]:
+                return tuple(
+                    {"identifier": identifier, "state": WorkState.PENDING.value}
+                    for identifier in work_identifiers
+                )
+
+            monkeypatch.setattr(Database, "enqueue_work", enqueue_work)
+            monkeypatch.setattr(Database, "work_progress", work_progress)
+        else:
+            monkeypatch.setattr(
+                facebook_refresh_workers,
+                "brave_navigation_headers",
+                lambda: pytest.fail("reused item pages must not prepare a Decodo request"),
+            )
+        identifiers = iter(f"identifier-{index}" for index in range(100))
 
         outcome = await facebook_refresh_workers._item_phase(  # pyright: ignore[reportPrivateUsage]
             payload,
@@ -549,8 +612,71 @@ async def test_item_phase_reuses_successful_pages_without_decodo_work(
                 attempt=1,
                 operation_identifier="refresh-operation",
             ),
-            RefreshWorkerDependencies(database=database, new_identifier=lambda: "unused"),
+            RefreshWorkerDependencies(database=database, new_identifier=lambda: next(identifiers)),
         )
+
+        if rereads_absent:
+            assert isinstance(outcome, RetryWork)
+            assert outcome.reason == {"kind": "waiting_for_item_collections"}
+            assert outcome.result["reused_successful_item_pages"] == 2
+            ((definition, requester),) = enqueued
+            assert outcome.result["item_collection_work_identifiers"] == [definition.identifier]
+            assert reread is not None
+            assert definition.payload["listing_id"] == reread[0]
+            assert requester.context["reason"] == reread[1]
+            reread_requester = requester.identifier
+
+            async def requested_reread(
+                _database: Database, *, requester_kind: tuple[str, ...], requester_identifier: str
+            ) -> tuple[str, ...]:
+                return (definition.identifier,) if requester_identifier == reread_requester else ()
+
+            async def reread_edges(
+                _database: Database, *, requester_kind: tuple[str, ...], requester_identifier: str
+            ) -> tuple[dict[str, Any], ...]:
+                return (
+                    ({"context": requester.context},)
+                    if requester_identifier == reread_requester
+                    else ()
+                )
+
+            async def failed_reread(
+                _database: Database, work_identifiers: tuple[str, ...]
+            ) -> tuple[dict[str, Any], ...]:
+                return tuple(
+                    {"identifier": identifier, "state": WorkState.TERMINAL_FAILURE.value}
+                    for identifier in work_identifiers
+                )
+
+            monkeypatch.setattr(Database, "requested_work_identifiers", requested_reread)
+            monkeypatch.setattr(Database, "requested_work_edges", reread_edges)
+            monkeypatch.setattr(Database, "work_progress", failed_reread)
+            resumed = await facebook_refresh_workers._item_phase(  # pyright: ignore[reportPrivateUsage]
+                payload,
+                refreshed_identifier,
+                AttemptContext(
+                    work_item_identifier="refresh-work",
+                    lease_token="refresh-lease",
+                    worker_identifier="refresh-worker",
+                    attempt=2,
+                    operation_identifier="refresh-operation-2",
+                ),
+                RefreshWorkerDependencies(
+                    database=database, new_identifier=lambda: next(identifiers)
+                ),
+            )
+            # The optional reread failed without failing the refresh.
+            assert isinstance(resumed, RetryWork)
+            assert resumed.reason == {"kind": "continue_refresh", "next_stage": "images"}
+            assert resumed.result["item_failures"] == 0
+            assert resumed.result["availability_check_failures"] == 1
+            assert resumed.result["absence_check_listing_identifiers"] == (
+                ["1"] if reread[1] == "absent_from_refresh" else []
+            )
+            assert resumed.result["reappearance_check_listing_identifiers"] == (
+                ["2"] if reread[1] == "reappeared_in_search" else []
+            )
+            return
 
         assert isinstance(outcome, RetryWork)
         assert outcome.reason == {"kind": "continue_refresh", "next_stage": "images"}

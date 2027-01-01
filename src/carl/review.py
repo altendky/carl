@@ -957,7 +957,7 @@ class ReviewApplication:
             code_provenance=code_provenance,
             source_tree_sha256=source_tree_sha256,
             capabilities=(
-                ServerCapability(identity=("carl", "mcp", "instructions"), version=74),
+                ServerCapability(identity=("carl", "mcp", "instructions"), version=75),
                 ServerCapability(identity=("carl", "mcp", "tool_contracts"), version=57),
                 ServerCapability(
                     identity=("carl", "facebook", "price_partition_search_only"), version=1
@@ -966,7 +966,7 @@ class ReviewApplication:
                 ServerCapability(identity=("carl", "mcp", "response_pages"), version=4),
                 ServerCapability(identity=("carl", "marketplace", "search_pipeline"), version=1),
                 ServerCapability(identity=("carl", "activity", "snapshot"), version=4),
-                ServerCapability(identity=("carl", "facebook", "search_refresh"), version=3),
+                ServerCapability(identity=("carl", "facebook", "search_refresh"), version=4),
                 ServerCapability(identity=("carl", "marketplace", "create_search"), version=1),
                 ServerCapability(identity=("carl", "marketplace", "search_group"), version=2),
                 ServerCapability(
@@ -1004,7 +1004,7 @@ class ReviewApplication:
                 ),
                 ServerCapability(identity=("carl", "facebook", "listing_availability"), version=1),
                 ServerCapability(identity=("carl", "review", "provenance_summary"), version=1),
-                ServerCapability(identity=("carl", "review", "composed_projection"), version=9),
+                ServerCapability(identity=("carl", "review", "composed_projection"), version=10),
                 ServerCapability(identity=("carl", "review", "workspace"), version=12),
                 ServerCapability(identity=("carl", "review", "workspace_bulk_review"), version=6),
                 ServerCapability(identity=("carl", "travel", "workspace_route_refresh"), version=2),

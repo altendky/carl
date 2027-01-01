@@ -717,6 +717,11 @@ class SearchRunCandidate(StrictModel):
     refresh_source_run_record_identifier: str | None = Field(default=None, min_length=1)
     stopping_reason: SearchStoppingReason | None
     search_scope_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    # The run's own coverage summary: a price-partitioned run that reads only the
+    # first page of a saturated partition is bounded even though it stopped after
+    # visiting every partition; a partial failure is incomplete.
+    coverage_complete: bool | None = None
+    partial_failure: bool = False
 
 
 class SearchMembershipOccurrenceCandidate(StrictModel):
@@ -1242,12 +1247,16 @@ def classify_search_comparison_coverage(
     stopping_reason: SearchStoppingReason | None,
     *,
     successfully_completed: bool | None = True,
+    coverage_complete: bool | None = None,
+    partial_failure: bool = False,
 ) -> SearchComparisonCoverage:
-    if successfully_completed is False:
+    if successfully_completed is False or partial_failure:
         return SearchComparisonCoverage.INCOMPLETE
     if successfully_completed is None or stopping_reason is None:
         return SearchComparisonCoverage.UNKNOWN
     if stopping_reason in _COMPLETE_STOPPING_REASONS:
+        if coverage_complete is False:
+            return SearchComparisonCoverage.BOUNDED
         return SearchComparisonCoverage.COMPLETE
     if stopping_reason in _INCOMPLETE_STOPPING_REASONS:
         return SearchComparisonCoverage.INCOMPLETE
@@ -1299,6 +1308,14 @@ def bounded_refresh_ancestry(
     )
 
 
+def classify_search_run_coverage(run: SearchRunCandidate) -> SearchComparisonCoverage:
+    return classify_search_comparison_coverage(
+        run.stopping_reason,
+        coverage_complete=run.coverage_complete,
+        partial_failure=run.partial_failure,
+    )
+
+
 def compose_search_membership(
     *,
     listing_identifier: str,
@@ -1346,7 +1363,7 @@ def compose_search_membership(
         )
         return selected.observed_at_utc
 
-    coverage = classify_search_comparison_coverage(selected_run.stopping_reason)
+    coverage = classify_search_run_coverage(selected_run)
     scope_changed = (
         selected_run.search_scope_sha256 is not None
         and last_run.search_scope_sha256 is not None

@@ -31,6 +31,7 @@ def refresh_failure_summary(result: dict[str, JsonValue]) -> RefreshFailureSumma
         + count("resumed_images_failed")
         + count("expired_image_renditions_skipped")
         + count("gallery_refresh_failures")
+        + count("availability_check_failures")
         > 0
     )
     return RefreshFailureSummary(

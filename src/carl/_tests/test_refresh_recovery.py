@@ -513,6 +513,17 @@ def test_description_and_image_failures_remain_visible() -> None:
     assert refresh_failure_summary(result).severity == "partial_failure"
 
 
+def test_failed_availability_checks_remain_visible() -> None:
+    result: dict[str, JsonValue] = {
+        "selected_unique_listings": 10,
+        "item_failures": 0,
+        "availability_check_failures": 1,
+    }
+    summary = refresh_failure_summary(result)
+    assert summary.severity == "partial_failure"
+    assert summary.failed_items == 0
+
+
 @pytest.mark.anyio
 async def test_facebook_retained_failure_and_recovery_records_are_consistent(
     tmp_path: Path,
