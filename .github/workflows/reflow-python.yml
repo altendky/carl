@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5
 
       - name: Install dependencies
         run: uv sync --locked --python 3.13.18
@@ -55,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5
 
       - name: Install dependencies
         run: uv sync --locked --python ${{ matrix.python-version }}
@@ -95,7 +95,7 @@ jobs:
 
       - name: Upload test results to Mergify CI Insights
         if: ${{ !cancelled() && env.MERGIFY_TOKEN_AVAILABLE == 'true' && hashFiles('test-results.xml') != '' }}
-        uses: mergifyio/gha-mergify-ci@1f2bdd8e484d3f5b12ad32dfc5e6a29de4706d43 # v44
+        uses: mergifyio/gha-mergify-ci@ba9fadbdb04ff410139db613c462ed9013e54fc8 # v55
         with:
           token: ${{ secrets.MERGIFY_TOKEN }}
           report_path: test-results.xml
@@ -110,7 +110,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5
+      - uses: jdx/mise-action@52c224d3fd1306f28093070a2459b5ad26d3fcf7 # v5
 
       - name: Install dependencies
         run: uv sync --locked --python 3.13.18
