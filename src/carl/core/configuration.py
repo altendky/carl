@@ -345,6 +345,65 @@ class EbayItemConfiguration(StrictModel):
         return self
 
 
+type _SecondsRange = Annotated[
+    tuple[
+        Annotated[float, Field(ge=0, le=3600, allow_inf_nan=False)],
+        Annotated[float, Field(ge=0, le=3600, allow_inf_nan=False)],
+    ],
+    BeforeValidator(_tuple_from_toml),
+]
+
+
+class SessionCountConfiguration(StrictModel):
+    """Equal values fix the number. Otherwise it moves as the site responds."""
+
+    start: int = Field(ge=1, le=64)
+    maximum: int = Field(ge=1, le=64)
+
+    @model_validator(mode="after")
+    def validate_order(self) -> "SessionCountConfiguration":
+        if self.maximum < self.start:
+            raise ValueError("Maximum sessions must be at least the starting number")
+        return self
+
+
+class SessionLimitConfiguration(StrictModel):
+    """Limits on one kind of work at one site, replacing the built-in ones."""
+
+    site: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    work: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    sessions: SessionCountConfiguration
+    gap_seconds: _SecondsRange = (0, 0)
+    rest_after: int = Field(default=0, ge=0, le=10_000)
+    rest_seconds: _SecondsRange = (60, 120)
+    # Refusals in a row before leaving a session. Unset uses the pool's general default.
+    refusals_before_replacing: int | None = Field(default=None, ge=1, le=20)
+
+    @model_validator(mode="after")
+    def validate_ranges(self) -> "SessionLimitConfiguration":
+        if any(low > high for low, high in (self.gap_seconds, self.rest_seconds)):
+            raise ValueError("Session gaps and rests must not end before they start")
+        return self
+
+
+class SessionPoolConfiguration(StrictModel):
+    """How much pooled network sessions may do at once, across all processes."""
+
+    # Work not yet using the pool still has its own request slots, so this starts low.
+    maximum_requests: int = Field(default=15, ge=1, le=256)
+    maximum_exit_group_requests: dict[str, Annotated[int, Field(ge=1, le=256)]] = Field(
+        default_factory=dict
+    )
+    limits: Annotated[tuple[SessionLimitConfiguration, ...], BeforeValidator(_tuple_from_toml)] = ()
+
+    @model_validator(mode="after")
+    def validate_unique_limits(self) -> "SessionPoolConfiguration":
+        scopes = [(item.site, item.work) for item in self.limits]
+        if len(scopes) != len(set(scopes)):
+            raise ValueError("Duplicate session limit")
+        return self
+
+
 class TravelOriginConfiguration(StrictModel):
     origin: TravelCoordinate | None = None
     origin_label: str | None = Field(default=None, min_length=1, max_length=500)
@@ -405,6 +464,7 @@ class CarlConfiguration(StrictModel):
     wireproxy: WireproxyToolConfiguration
     ebay_search: EbaySearchConfiguration = Field(default_factory=EbaySearchConfiguration)
     ebay_item: EbayItemConfiguration = Field(default_factory=EbayItemConfiguration)
+    session_pool: SessionPoolConfiguration = Field(default_factory=SessionPoolConfiguration)
     openrouteservice: OpenrouteserviceConfiguration | None = None
     travel: TravelConfiguration | None = None
     osrm: OsrmConfiguration | None = None

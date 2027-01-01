@@ -15,8 +15,8 @@ from carl.io.stage_workers import StageHandlerRegistry
 def build_session_stage_registry(
     *, facebook: FacebookSessionStageDependencies, ebay: EbaySessionStageDependencies
 ) -> StageHandlerRegistry:
-    if facebook.database is not ebay.database or facebook.residents is not ebay.residents:
-        raise ValueError("Session adapters must share their database and resident pool")
+    if facebook.database is not ebay.database:
+        raise ValueError("Session adapters must share their database")
     registries = (
         build_parallel_search_registry(facebook, build_facebook_session_stage_registry(facebook)),
         build_ebay_session_stage_registry(ebay),

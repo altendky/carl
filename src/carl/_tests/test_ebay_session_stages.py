@@ -1,4 +1,4 @@
-"""Offline resident eBay sessions rotate capture and CPU publication permits."""
+"""Offline eBay stages borrow pooled sessions between capture and CPU publication."""
 
 # pyright: reportPrivateUsage=false
 
@@ -8,7 +8,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from time import time_ns
-from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
@@ -22,19 +21,21 @@ from carl._tests.test_ebay_workers import _directories
 from carl.core.configuration import EbayItemConfiguration, EbaySearchConfiguration
 from carl.core.ebay import CollectEbaySearchPayload, EbaySearchRequest, collect_ebay_search_work
 from carl.core.ebay_items import CollectEbayItemPayload, EbayItemRequest, collect_ebay_item_work
-from carl.core.http import RequestPlan
-from carl.core.residents import ResidentRequestCharge
-from carl.core.stages import StageAttemptContext, StageDefinition
+from carl.core.http import FormField, RequestPlan
+from carl.core.session_pool import DefaultPoolPolicy
+from carl.core.stages import StageAttemptContext, StageDefinition, StageRequestCharge
 from carl.core.work import WorkCapability, WorkRequester
 from carl.ebay_session_stages import (
-    BoundedEbayAcquirer,
     EbaySessionStageDependencies,
     SessionPhasePayload,
     build_ebay_session_stage_registry,
 )
+from carl.io.decodo_pool import PooledStack
 from carl.io.httpx import Acquisition, AcquisitionFailure, IdentifierFactory
 from carl.io.proton import SharedProtonWireproxyManager
 from carl.io.resident_sessions import ResidentSessionPool
+from carl.io.session_pool import ChannelClient, Cookies, ScreeningLimit, SessionPool
+from carl.io.session_store import Grant, MintedExit
 from carl.io.sqlite import Database
 from carl.io.stage_publication import StageHandlerResult, StagePublication
 from carl.io.stage_workers import StageHandlerRegistry, TypedStageHandler
@@ -65,38 +66,72 @@ class _Client:
     plans: list[RequestPlan] = field(default_factory=list)
     closed: bool = False
 
-    def is_closed(self) -> bool:
-        return self.closed
-
-    def retained_bytes(self) -> int:
-        # Fixture responses belong to the test, not the production session value.
-        return 256
-
-    async def acquire(self, plan: RequestPlan, new_identifier: IdentifierFactory) -> Acquisition:
-        raise AssertionError("Resident stages must capture without transport-side decoding")
-
-    async def capture(self, plan: RequestPlan, new_identifier: IdentifierFactory) -> Acquisition:
-        assert not self.closed
+    async def send(
+        self,
+        plan: RequestPlan,
+        form_fields: tuple[FormField, ...] | None,
+        new_identifier: IdentifierFactory,
+    ) -> Acquisition:
+        assert not self.closed and form_fields is None
         self.plans.append(plan)
         response = self.responses.pop(0)
         if isinstance(response, AcquisitionFailure):
             raise response
         return await _Acquirer(response[0], status_code=response[1]).acquire(plan, new_identifier)
 
+    def cookies(self) -> Cookies:
+        return ()
+
+    def is_usable(self) -> bool:
+        return True
+
+
+class _Exits:
+    network_path = ("decodo", "personal", "carl")
+
+    def can_open(self, unavailable: frozenset[str]) -> bool:
+        return True
+
+    def mint(self, now: float, unavailable: frozenset[str]) -> MintedExit:
+        return MintedExit({}, 1, None)
+
 
 @dataclass
 class _Sessions:
+    """A real pool whose sites answer from one list, homepages included."""
+
     responses: list[tuple[bytes, int] | AcquisitionFailure]
     clients: list[_Client] = field(default_factory=list)
+    policy: DefaultPoolPolicy = field(default_factory=lambda: DefaultPoolPolicy(limits=()))
+    pool: SessionPool | None = None
 
     @asynccontextmanager
-    async def __call__(self, identifier: str) -> AsyncGenerator[BoundedEbayAcquirer]:
+    async def _client(self, grant: Grant, cookies: Cookies) -> AsyncGenerator[ChannelClient]:
         client = _Client(self.responses)
         self.clients.append(client)
         try:
             yield client
         finally:
             client.closed = True
+
+    @asynccontextmanager
+    async def managed(self) -> AsyncGenerator[None]:
+        async with SessionPool.open(
+            None, policy=self.policy, sources={"fake": _Exits()}, clients={"fake": self._client}
+        ) as self.pool:
+            yield
+
+    async def stack(self, identifier: str) -> PooledStack:
+        assert self.pool is not None
+        return PooledStack(self.pool, ("fake",), "fake", _Exits.network_path)
+
+    @property
+    def plans(self) -> list[RequestPlan]:
+        return [plan for client in self.clients for plan in client.plans]
+
+    @property
+    def page_plans(self) -> list[RequestPlan]:
+        return [plan for plan in self.plans if plan.url != "https://www.ebay.com/"]
 
 
 async def _setup(
@@ -107,7 +142,6 @@ async def _setup(
     item: bool = False,
     attempts: int = 3,
     fetch: bool = False,
-    home_attempts: int = 2,
     retained_holdoff_seconds: float = 0.0,
 ) -> tuple[ResidentSessionPool, StageDefinition]:
     pool = ResidentSessionPool(
@@ -119,11 +153,9 @@ async def _setup(
             _directories(tmp_path),
             lambda: str(uuid4()),
             SharedProtonWireproxyManager(),
-            pool,
-            session_factory=sessions,
+            sessions,
             search_policy=EbaySearchConfiguration(
                 maximum_page_attempts=attempts,
-                maximum_homepage_attempts=home_attempts,
                 minimum_holdoff_seconds=retained_holdoff_seconds,
                 maximum_holdoff_seconds=retained_holdoff_seconds,
             ),
@@ -163,27 +195,27 @@ async def _setup(
     return pool, adapter.initial_stage(work, str(uuid4()), str(uuid4()))
 
 
-async def _run(pool: ResidentSessionPool, stage: StageDefinition) -> None:
+async def _run(pool: ResidentSessionPool, stage: StageDefinition, sessions: _Sessions) -> None:
     work = await pool.manager.database.work(stage.work_item_identifier)
     adapter = pool.registry.require_adapter(
         WorkCapability(
             kind=tuple(work["kind"]), payload_schema_version=work["payload_schema_version"]
         )
     )
-    async with pool.managed():
+    async with sessions.managed(), pool.managed():
         with anyio.fail_after(10):
             assert await pool.submit(stage, component=adapter.component)
             await pool.wait_idle()
     assert not pool.errors
 
 
-async def test_search_resident_keeps_session_and_private_fetch_token_across_phases(
+async def test_search_keeps_one_session_and_private_fetch_token_across_phases(
     tmp_path: Path,
 ) -> None:
     sessions = _Sessions([(b"home", 200), (_html(next_page=True), 200), (_html(2), 200)])
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, stage = await _setup(database, tmp_path, sessions, fetch=True)
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "completed"
         assert work["attempt"] == 1
@@ -208,7 +240,7 @@ async def test_search_resident_keeps_session_and_private_fetch_token_across_phas
                     (stage.work_item_identifier,),
                 )
             ).fetchall()
-        assert len(rows) == 7
+        assert len(rows) == 5
         assert all(
             len(str(row[0]).encode()) < 65_536 and "resident-pagination-token" not in str(row[0])
             for row in rows
@@ -220,40 +252,92 @@ async def test_home_and_page_challenges_preserve_budgets_without_retained_holds(
     tmp_path: Path,
     retained_holdoff_seconds: float,
 ) -> None:
-    sessions = _Sessions([(b"blocked", 403), (b"home", 200), (b"blocked", 403), (_html(), 200)])
+    sessions = _Sessions(
+        [
+            *[(b"blocked", 403)] * 2,
+            *[(b"home", 200), (b"blocked", 403)],
+            *[(b"home", 200), (_html(), 200)],
+        ]
+    )
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, stage = await _setup(
             database, tmp_path, sessions, retained_holdoff_seconds=retained_holdoff_seconds
         )
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "completed" and work["attempt"] == 1
-        assert len(sessions.clients) == 1 and len(sessions.clients[0].plans) == 4
-        assert not any(header.name == b"Referer" for header in sessions.clients[0].plans[0].headers)
-        assert any(header.name == b"Referer" for header in sessions.clients[0].plans[1].headers)
+        # A second homepage refusal, or a refused search, moves on to another exit.
+        assert [len(client.plans) for client in sessions.clients] == [2, 2, 2]
         acquisitions = await database.records_by_kind(("carl", "http", "acquisition"))
-        assert [value["request_attempt"] for _, value in acquisitions] == [1, 2, 1, 2]
+        assert [value["request_attempt"] for _, value in acquisitions] == [1, 2]
+        first, second = (value["session_pool"] for _, value in acquisitions)
+        assert first["hunt"]["reasons"] == {"homepage_challenged": 1}
+        assert first["verdict"] == "challenged" and second["hunt"] is None
+        assert first["channel"] != second["channel"]
 
 
 async def test_search_exhausted_local_budget_uses_outer_retry_without_reset(tmp_path: Path) -> None:
-    sessions = _Sessions([(b"home", 200), (b"blocked", 429), (b"blocked", 429), (b"blocked", 429)])
+    sessions = _Sessions([(b"home", 200), (b"blocked", 429)] * 3)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, stage = await _setup(database, tmp_path, sessions)
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "pending" and work["attempt"] == 1
         assert work["result"]["state"] == "retryable_failure"
-        assert len(sessions.clients) == 1 and len(sessions.clients[0].plans) == 4
+        assert len(sessions.clients) == len(sessions.page_plans) == 3
+
+
+async def test_refused_everywhere_waits_between_hunts_then_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stages, "EXIT_SCREENING", ScreeningLimit(2, 60))
+    policy = DefaultPoolPolicy(limits=(), hunt_pause_seconds=0.05)
+    sessions = _Sessions([(b"blocked", 403)] * 12, policy=policy)
+    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
+        pool, stage = await _setup(database, tmp_path, sessions)
+        await _run(pool, stage, sessions)
+        work = await database.work(stage.work_item_identifier)
+        assert work["state"] == "terminal_failure" and work["attempt"] == 1
+        failure = work["result"]["acquisition"]
+        assert failure["stopping_condition"] == "session_unavailable"
+        assert failure["session_pool"]["failed_hunts"] == 3
+        assert failure["session_pool"]["hunt"]["exits_rejected"] == 2
+        assert len(sessions.clients) == 6 and not sessions.page_plans
+        # Nothing was requested for the search itself, so no attempt was spent.
+        assert await database.records_by_kind(("carl", "http", "acquisition")) == ()
+
+
+async def test_searches_share_a_session_with_later_work(tmp_path: Path) -> None:
+    sessions = _Sessions([(b"home", 200), (_html(), 200), (_item_html(), 200)])
+    async with (
+        Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database,
+        sessions.managed(),
+    ):
+        for item in (False, True):
+            pool, stage = await _setup(database, tmp_path, sessions, item=item)
+            work = await database.work(stage.work_item_identifier)
+            adapter = pool.registry.require_adapter(
+                WorkCapability(
+                    kind=tuple(work["kind"]), payload_schema_version=work["payload_schema_version"]
+                )
+            )
+            async with pool.managed():
+                with anyio.fail_after(10):
+                    assert await pool.submit(stage, component=adapter.component)
+                    await pool.wait_idle()
+            work = await database.work(stage.work_item_identifier)
+            assert work["state"] == "completed"
+        assert len(sessions.clients) == 1 and not sessions.responses
 
 
 @pytest.mark.parametrize("blocked", (False, True))
 @pytest.mark.parametrize("retained_holdoff_seconds", (0.0, 60.0))
-async def test_item_same_session_loop_and_followup(
+async def test_item_retry_on_another_session_and_followup(
     tmp_path: Path, blocked: bool, retained_holdoff_seconds: float
 ) -> None:
-    responses: list[tuple[bytes, int] | AcquisitionFailure] = [(_item_html(), 200)]
+    responses: list[tuple[bytes, int] | AcquisitionFailure] = [(b"home", 200), (_item_html(), 200)]
     if blocked:
-        responses.insert(0, (b"<title>Pardon Our Interruption</title>", 403))
+        responses[:0] = [(b"home", 200), (b"<title>Pardon Our Interruption</title>", 403)]
     sessions = _Sessions(responses)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, stage = await _setup(
@@ -263,7 +347,7 @@ async def test_item_same_session_loop_and_followup(
             item=True,
             retained_holdoff_seconds=retained_holdoff_seconds,
         )
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "completed"
         assert (
@@ -273,7 +357,8 @@ async def test_item_same_session_loop_and_followup(
         )
         follow = await database.work(work["result"]["extraction_work_identifier"])
         assert follow["state"] == "pending"
-        assert len(sessions.clients) == 1 and sessions.clients[0].closed
+        assert len(sessions.clients) == 1 + blocked
+        assert all(client.closed for client in sessions.clients)
 
 
 async def test_cpu_checkpoint_corruption_is_terminal_without_another_capture(
@@ -298,11 +383,11 @@ async def test_cpu_checkpoint_corruption_is_terminal_without_another_capture(
                 TypedStageHandler(original.kind, 1, SessionPhasePayload, corrupt),
             ),
         )
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "terminal_failure"
         assert work["result"]["state"] == "checkpoint_failed"
-        assert len(sessions.clients[0].plans) == 1
+        assert len(sessions.page_plans) == 1
 
 
 async def test_checkpoint_storage_failure_is_terminal_after_one_capture(
@@ -316,10 +401,10 @@ async def test_checkpoint_storage_failure_is_terminal_after_one_capture(
     monkeypatch.setattr(stages, "checkpoint_acquisition", fail)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, stage = await _setup(database, tmp_path, sessions)
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "terminal_failure"
-        assert len(sessions.clients[0].plans) == 1
+        assert len(sessions.page_plans) == 1
 
 
 async def test_transport_failure_releases_session_and_preserves_retry_policy(
@@ -327,21 +412,22 @@ async def test_transport_failure_releases_session_and_preserves_retry_policy(
 ) -> None:
     sessions = _Sessions(
         [
+            (b"home", 200),
             AcquisitionFailure(
                 "offline failure",
                 result={
                     "stopping_condition": "transport_failure",
                     "exception_type": "TimeoutError",
                 },
-            )
+            ),
         ]
     )
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, stage = await _setup(database, tmp_path, sessions)
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "pending"
-        assert sessions.clients[0].closed and len(sessions.clients[0].plans) == 1
+        assert sessions.clients[0].closed and len(sessions.page_plans) == 1
 
 
 @pytest.mark.parametrize("item", (False, True))
@@ -360,10 +446,10 @@ async def test_partial_transport_failure_keeps_external_raw_evidence(
         },
         bodies=acquisition.bodies,
     )
-    sessions = _Sessions([failure])
+    sessions = _Sessions([(b"home", 200), failure])
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, stage = await _setup(database, tmp_path, sessions, item=item)
-        await _run(pool, stage)
+        await _run(pool, stage, sessions)
         work = await database.work(stage.work_item_identifier)
         assert work["state"] == "pending" and work["attempt"] == 1
         metadata = await database.get_external_artifact_metadata(acquisition.bodies[0].identifier)
@@ -376,7 +462,7 @@ async def test_partial_transport_failure_keeps_external_raw_evidence(
             assert isinstance(records[0][1], dict)
             failed = await database.operation(str(records[0][1]["operation_identifier"]))
             assert failed["state"] == "failed"
-        assert sessions.clients[0].closed and len(sessions.clients[0].plans) == 1
+        assert sessions.clients[0].closed and len(sessions.page_plans) == 1
 
 
 async def test_parked_cpu_checkpoint_reopens_database_without_refetching_paid_page(
@@ -394,7 +480,7 @@ async def test_parked_cpu_checkpoint_reopens_database_without_refetching_paid_pa
             payload: SessionPhasePayload, context: StageAttemptContext
         ) -> StageHandlerResult:
             result = await original.execute(payload.model_dump(mode="json"), context)
-            if isinstance(result, StagePublication) and len(sessions.clients[0].plans) == 2:
+            if isinstance(result, StagePublication) and len(sessions.page_plans) == 1:
                 outcome = result.outcome
                 assert isinstance(outcome, stages.WaitWork)
                 continuation = outcome.continuation.model_copy(
@@ -413,7 +499,7 @@ async def test_parked_cpu_checkpoint_reopens_database_without_refetching_paid_pa
                 pool.registry.handlers[2],
             ),
         )
-        await _run(pool, initial)
+        await _run(pool, initial, sessions)
         work = await database.work(initial.work_item_identifier)
         assert work["state"] in {"pending", "leased"} and work["attempt"] == 1
         assert len(sessions.clients[0].plans) == 2 and sessions.clients[0].closed
@@ -438,13 +524,12 @@ async def test_parked_cpu_checkpoint_reopens_database_without_refetching_paid_pa
                 _directories(tmp_path),
                 lambda: str(uuid4()),
                 SharedProtonWireproxyManager(),
-                pool,
-                session_factory=sessions,
+                sessions,
                 fetch_pagination=True,
             )
         )
         pending = await database.stage(pending_identifier)
-        await _run(pool, pending)
+        await _run(pool, pending, sessions)
         work = await database.work(initial.work_item_identifier)
         assert work["state"] == "completed" and work["attempt"] == 1
         assert work["result"]["page_count"] == 2
@@ -458,36 +543,6 @@ async def test_parked_cpu_checkpoint_reopens_database_without_refetching_paid_pa
         )
 
 
-async def test_unsupported_capture_is_terminal_and_closes_opened_provider(tmp_path: Path) -> None:
-    closed = False
-
-    @asynccontextmanager
-    async def legacy_factory(identifier: str) -> AsyncGenerator[BoundedEbayAcquirer]:
-        nonlocal closed
-        try:
-            yield cast(BoundedEbayAcquirer, cast(object, SimpleNamespace(identifier=identifier)))
-        finally:
-            closed = True
-
-    async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
-        pool, initial = await _setup(database, tmp_path, _Sessions([]))
-        pool.registry = build_ebay_session_stage_registry(
-            EbaySessionStageDependencies(
-                database,
-                _directories(tmp_path),
-                lambda: str(uuid4()),
-                SharedProtonWireproxyManager(),
-                pool,
-                session_factory=legacy_factory,
-            )
-        )
-        await _run(pool, initial)
-        work = await database.work(initial.work_item_identifier)
-        assert work["state"] == "terminal_failure" and closed
-        assert work["result"]["state"] == "configuration_failed"
-        assert await database.records_by_kind(("carl", "http", "stage_acquisition")) == ()
-
-
 class _CrashAfterCapture(BaseException):
     pass
 
@@ -496,9 +551,7 @@ class _CrashAfterCapture(BaseException):
 async def test_recovered_capture_persists_charged_ordinal_instead_of_response_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, item: bool
 ) -> None:
-    sessions = _Sessions(
-        [(_item_html(), 200)] * 2 if item else [(b"home", 200), (b"home", 200), (_html(), 200)]
-    )
+    sessions = _Sessions([(b"home", 200), (_item_html() if item else _html(), 200)] * 2)
     checkpoint = stages.checkpoint_acquisition
     crashed = False
 
@@ -517,7 +570,7 @@ async def test_recovered_capture_persists_charged_ordinal_instead_of_response_co
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, initial = await _setup(database, tmp_path, sessions, item=item)
         adapter = pool.registry.adapters[-1] if item else pool.registry.adapters[0]
-        async with pool.managed():
+        async with sessions.managed(), pool.managed():
             assert await pool.submit(initial, component=adapter.component)
             await pool.wait_idle()
         assert list(pool.errors.values()) == ["_CrashAfterCapture"]
@@ -543,12 +596,11 @@ async def test_recovered_capture_persists_charged_ordinal_instead_of_response_co
                 _directories(tmp_path),
                 lambda: str(uuid4()),
                 SharedProtonWireproxyManager(),
-                pool,
-                session_factory=sessions,
+                sessions,
                 item_policy=EbayItemConfiguration(maximum_page_attempts=3),
             )
         )
-        await _run(pool, pending)
+        await _run(pool, pending, sessions)
         work = await database.work(initial.work_item_identifier)
         assert work["state"] == "completed" and work["attempt"] == 1
         acquisitions = await database.records_by_kind(("carl", "http", "acquisition"))
@@ -561,7 +613,7 @@ async def test_recovered_capture_persists_charged_ordinal_instead_of_response_co
 async def test_idempotent_request_charge_never_dispatches_a_second_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    charge = Database.charge_resident_request
+    charge = Database.charge_stage_request
 
     async def repeated(
         database: Database,
@@ -570,7 +622,7 @@ async def test_idempotent_request_charge_never_dispatches_a_second_time(
         request_identity: tuple[str, ...],
         maximum_attempts: int,
         now_utc_ns: int,
-    ) -> ResidentRequestCharge | None:
+    ) -> StageRequestCharge | None:
         first = await charge(
             database,
             context,
@@ -587,13 +639,13 @@ async def test_idempotent_request_charge_never_dispatches_a_second_time(
             now_utc_ns=now_utc_ns,
         )
 
-    monkeypatch.setattr(Database, "charge_resident_request", repeated)
-    sessions = _Sessions([])
+    monkeypatch.setattr(Database, "charge_stage_request", repeated)
+    sessions = _Sessions([(b"home", 200)])
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, initial = await _setup(database, tmp_path, sessions)
-        await _run(pool, initial)
+        await _run(pool, initial, sessions)
         work = await database.work(initial.work_item_identifier)
-        assert work["state"] == "pending" and not sessions.clients
+        assert work["state"] == "pending" and not sessions.page_plans
         assert work["result"]["acquisition"]["failure_phase"] == "uncertain_previous_dispatch"
 
 
@@ -601,20 +653,23 @@ async def test_item_retry_inherits_uncertain_requests_and_labels_seventh_dispatc
     tmp_path: Path,
 ) -> None:
     responses: list[tuple[bytes, int] | AcquisitionFailure] = [
-        (b"<title>Pardon Our Interruption</title>", 403)
+        (b"home", 200),
+        (b"<title>Pardon Our Interruption</title>", 403),
     ] * 5
     responses.extend(
         [
+            (b"home", 200),
             AcquisitionFailure(
                 "request failed", result={"stopping_condition": "transport_failure"}
             ),
+            (b"home", 200),
             (_item_html(), 200),
         ]
     )
     sessions = _Sessions(responses)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         pool, initial = await _setup(database, tmp_path, sessions, item=True, attempts=7)
-        await _run(pool, initial)
+        await _run(pool, initial, sessions)
         work = await database.work(initial.work_item_identifier)
         assert work["state"] == "pending" and work["result"]["request_attempts"] == 6
         assert len(work["result"]["acquisition_record_identifiers"]) == 5
@@ -631,8 +686,7 @@ async def test_item_retry_inherits_uncertain_requests_and_labels_seventh_dispatc
                 _directories(tmp_path),
                 lambda: str(uuid4()),
                 SharedProtonWireproxyManager(),
-                pool,
-                session_factory=sessions,
+                sessions,
                 item_policy=EbayItemConfiguration(maximum_page_attempts=7),
             )
         )
@@ -645,11 +699,11 @@ async def test_item_retry_inherits_uncertain_requests_and_labels_seventh_dispatc
                 kind=definition.kind, payload_schema_version=definition.payload_schema_version
             )
         )
-        await _run(pool, adapter.initial_stage(definition, str(uuid4()), str(uuid4())))
+        await _run(pool, adapter.initial_stage(definition, str(uuid4()), str(uuid4())), sessions)
         work = await database.work(initial.work_item_identifier)
         assert work["state"] == "completed" and work["attempt"] == 2
         assert work["result"]["request_attempts"] == 7
-        assert sum(len(client.plans) for client in sessions.clients) == 7
+        assert len(sessions.page_plans) == 7
         _, _, acquisition = await database.get_record(
             work["result"]["acquisition_record_identifier"]
         )
@@ -665,30 +719,19 @@ async def test_item_retry_inherits_uncertain_requests_and_labels_seventh_dispatc
         assert rows == [(7, 7)]
 
 
-@pytest.mark.parametrize("phase", ("homepage", "page", "item"))
+@pytest.mark.parametrize("phase", ("page", "item"))
 async def test_uncertain_dispatches_remain_bounded_across_resident_incarnations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
-    maximum = 2 if phase == "homepage" else 7 if phase == "item" else 3
-    sessions = _Sessions(
-        [(b"home", 200)] * 10
-        if phase == "homepage"
-        else [(_item_html(), 200)] * 10
-        if phase == "item"
-        else [(b"home", 200), (_html(), 200)] * 10
-    )
+    maximum = 7 if phase == "item" else 3
+    sessions = _Sessions([(b"home", 200), (_item_html() if phase == "item" else _html(), 200)] * 10)
+
     checkpoint = stages.checkpoint_acquisition
 
     async def crash_after_capture(acquisition: Acquisition, **kwargs: object):
-        url = acquisition.record.get("effective_url")
-        crash = isinstance(url, str) and (
-            phase == "item"
-            or (phase == "homepage" and url == "https://www.ebay.com/")
-            or (phase == "page" and "/sch/" in url)
-        )
-        if crash:
+        if "effective_url" in acquisition.record:
             raise _CrashAfterCapture()
-        # Preserve the typed public signature while forwarding the actual call.
+        # A refused charge still records its failure. Nothing was sent for it.
         return await checkpoint(
             acquisition,
             data_directory=cast(Path, kwargs["data_directory"]),
@@ -703,7 +746,6 @@ async def test_uncertain_dispatches_remain_bounded_across_resident_incarnations(
             sessions,
             item=phase == "item",
             attempts=maximum,
-            home_attempts=20 if phase == "page" else 2,
         )
         pending = initial
         for incarnation in range(maximum + 1):
@@ -721,11 +763,9 @@ async def test_uncertain_dispatches_remain_bounded_across_resident_incarnations(
                         _directories(tmp_path),
                         lambda: str(uuid4()),
                         SharedProtonWireproxyManager(),
-                        pool,
-                        session_factory=sessions,
+                        sessions,
                         search_policy=EbaySearchConfiguration(
                             maximum_page_attempts=3,
-                            maximum_homepage_attempts=20 if phase == "page" else 2,
                         ),
                         item_policy=EbayItemConfiguration(maximum_page_attempts=maximum),
                     )
@@ -736,7 +776,7 @@ async def test_uncertain_dispatches_remain_bounded_across_resident_incarnations(
                     kind=tuple(work["kind"]), payload_schema_version=work["payload_schema_version"]
                 )
             )
-            async with pool.managed():
+            async with sessions.managed(), pool.managed():
                 with anyio.fail_after(10):
                     assert await pool.submit(pending, component=adapter.component)
                     await pool.wait_idle()
@@ -757,15 +797,7 @@ async def test_uncertain_dispatches_remain_bounded_across_resident_incarnations(
                 assert pending.operation_identifier == initial.operation_identifier
             else:
                 assert not pool.errors and work["state"] == "pending"
-        plans = [plan for client in sessions.clients for plan in client.plans]
-        target_plans = [
-            plan
-            for plan in plans
-            if phase == "item"
-            or (phase == "homepage" and plan.url == "https://www.ebay.com/")
-            or (phase == "page" and "/sch/" in plan.url)
-        ]
-        assert len(target_plans) == maximum
+        assert len(sessions.page_plans) == maximum
         async with database._connections.reader() as connection:
             rows = await (
                 await connection.execute(
@@ -809,8 +841,7 @@ async def test_uncertain_dispatches_remain_bounded_across_resident_incarnations(
                     _directories(tmp_path),
                     lambda: str(uuid4()),
                     SharedProtonWireproxyManager(),
-                    pool,
-                    session_factory=sessions,
+                    sessions,
                     item_policy=EbayItemConfiguration(maximum_page_attempts=7),
                 )
             )
@@ -823,8 +854,10 @@ async def test_uncertain_dispatches_remain_bounded_across_resident_incarnations(
                     kind=definition.kind, payload_schema_version=definition.payload_schema_version
                 )
             )
-            await _run(pool, adapter.initial_stage(definition, str(uuid4()), str(uuid4())))
+            await _run(
+                pool, adapter.initial_stage(definition, str(uuid4()), str(uuid4())), sessions
+            )
             work = await database.work(initial.work_item_identifier)
             assert work["state"] == "terminal_failure" and work["attempt"] == 2
             assert work["result"]["request_attempts"] == 7
-            assert sum(len(client.plans) for client in sessions.clients) == 7
+            assert len(sessions.page_plans) == 7

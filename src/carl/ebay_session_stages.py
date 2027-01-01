@@ -1,14 +1,18 @@
-"""Serial resident eBay clients with durable HTTP/CPU continuations."""
+"""eBay searches and item pages on pooled sessions, with durable HTTP/CPU continuations.
+
+Each request borrows a session and returns it. Later pages ask for the same one back.
+"""
 
 # The legacy adapters provide the same pure publication and retry policies.
 # pyright: reportPrivateUsage=false
 
-from collections.abc import AsyncGenerator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+import logging
+import sqlite3
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import perf_counter_ns, time_ns
-from typing import Literal, Protocol, cast
+from typing import Literal, cast
 
 from pydantic import Field, model_validator
 
@@ -19,12 +23,14 @@ from carl.core.ebay import (
     EBAY_SEARCH_FAILURE_KINDS,
     LEGACY_COLLECT_EBAY_SEARCH_PAYLOAD_SCHEMA_VERSION,
     CollectEbaySearchPayload,
+    EbaySearchRequest,
     ebay_homepage_plan,
     ebay_search_plan,
 )
 from carl.core.ebay_items import (
     COLLECT_EBAY_ITEM_WORK_KIND,
     CollectEbayItemPayload,
+    EbayItemRequest,
     EbayItemResponseKind,
     ebay_item_plan,
 )
@@ -35,8 +41,10 @@ from carl.core.ebay_search_support import (
 )
 from carl.core.http import RequestPlan
 from carl.core.json import encode_json
-from carl.core.models import Header, JsonValue, NamedInput, NamedOutput, RecordDraft, StrictModel
+from carl.core.models import JsonValue, NamedInput, NamedOutput, RecordDraft, StrictModel
 from carl.core.resources import ResourceRequest
+from carl.core.session_pool import ExchangeRef, LeasePriority, LeaseRequest
+from carl.core.site_profiles import Assessment, PageKind, Verdict
 from carl.core.stages import (
     StageAttemptContext,
     StageDefinition,
@@ -48,7 +56,6 @@ from carl.core.work import WorkCapability, WorkDefinition
 from carl.core.worker import RetryWork, TerminalFailureWork
 from carl.ebay import (
     COLLECT_EBAY_SEARCH,
-    COLLECT_EBAY_SEARCH_HOMEPAGE,
     RUN_EBAY_SEARCH_WORK,
     _attempt_summary,
     _terminal_response,
@@ -70,25 +77,27 @@ from carl.ebay_workers import (
     search_acquisition_failure_work,
     search_result_work,
 )
-from carl.io.configuration import (
-    ConfigurationFailure,
-    decodo_wreq_stack_settings,
-    load_configuration,
-)
-from carl.io.decodo import ManagedDecodoWreqAcquirer
+from carl.io.configuration import ConfigurationFailure
+from carl.io.decodo_pool import PooledStacks
 from carl.io.http_checkpoints import HttpCheckpoint, checkpoint_acquisition, restore_acquisition
 from carl.io.httpx import (
     Acquisition,
     AcquisitionFailure,
-    HttpCaptureAcquirer,
     RouteConfigurationFailure,
     completed_capture_after_close_failure,
 )
 from carl.io.network_activity import acquire_for_network_activity, network_activity_definition
 from carl.io.paths import CarlDirectories
 from carl.io.proton import ProtonSessionManager
-from carl.io.resident_sessions import ResidentHandle, ResidentValue
 from carl.io.resource_permits import run_cpu
+from carl.io.session_pool import (
+    ChannelMemo,
+    Exchange,
+    PreparedRequest,
+    SessionPool,
+    SessionUnavailable,
+)
+from carl.io.session_screening import EXIT_SCREENING, homepage_setup
 from carl.io.sqlite import Database
 from carl.io.stage_publication import ChildOperationDraft, StageHandlerResult, StagePublication
 from carl.io.stage_workers import StageHandlerRegistry, TypedStageHandler, WorkStageAdapter
@@ -97,40 +106,20 @@ _PREPARE = ("carl", "ebay", "stage", "resident", "prepare")
 _CAPTURE = ("carl", "ebay", "stage", "resident", "capture")
 _PROCESS = ("carl", "ebay", "stage", "resident", "process")
 _PROGRESS = ("carl", "ebay", "session_stage_progress")
-
-
-class BoundedEbayAcquirer(HttpCaptureAcquirer, Protocol):
-    def retained_bytes(self) -> int: ...
-
-    def is_closed(self) -> bool: ...
+# The stage kinds keep their recorded names. Nothing here owns a resident any more.
+EBAY_CAPTURE_STAGE_KIND = _CAPTURE
+EBAY_PAGE_WORK_KINDS = frozenset({COLLECT_EBAY_SEARCH_WORK_KIND, COLLECT_EBAY_ITEM_WORK_KIND})
+# Each one already tried many exits, with a pause between.
+_MAXIMUM_FAILED_HUNTS = 3
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
-class EbayResident:
-    acquirer: BoundedEbayAcquirer
-    pagination_token: str | None = None
-    previous_url: str | None = None
-    homepage_requests: int = 0
+class _Pagination:
+    """Private to one session: lets it fetch the next page as eBay's own script does."""
 
-    def is_closed(self) -> bool:
-        return self.acquirer.is_closed()
-
-    def retained_bytes(self) -> int:
-        return self.acquirer.retained_bytes() + sum(
-            len(value.encode("utf-8"))
-            for value in (self.pagination_token, self.previous_url)
-            if value
-        )
-
-
-class EbayResidentPool(Protocol):
-    async def get_or_open[T: ResidentValue](
-        self, identifier: str, factory: Callable[[str], AbstractAsyncContextManager[T]]
-    ) -> ResidentHandle[T]: ...
-
-    def peek(self, identifier: str) -> ResidentHandle[ResidentValue] | None: ...
-
-    async def close(self, identifier: str) -> None: ...
+    token: str
+    previous_url: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,13 +128,12 @@ class EbaySessionStageDependencies:
     directories: CarlDirectories
     new_identifier: Callable[[], str]
     proton_manager: ProtonSessionManager
-    residents: EbayResidentPool
-    session_factory: Callable[[str], AbstractAsyncContextManager[BoundedEbayAcquirer]] | None = None
-    network_path: tuple[str, ...] = ("decodo", "personal", "carl")
+    stacks: PooledStacks
+    # Replace the configured policies, for tests.
     search_policy: EbaySearchConfiguration | None = None
     item_policy: EbayItemConfiguration | None = None
-    retry_scope: Literal["stack", "independent_session"] = "stack"
-    fetch_pagination: bool = False
+    fetch_pagination: bool | None = None
+    maximum_wait_seconds: float = 120
     utc_now_ns: Callable[[], int] = time_ns
 
 
@@ -172,7 +160,14 @@ class SessionProgress(StrictModel):
     acquisition_identifier: str | None = None
     acquisition_summary: dict[str, JsonValue] | None = None
     pagination: dict[str, JsonValue] | None = None
+    # Retained so that work recorded before sessions were pooled can still be read.
     bootstrap: bool = False
+    # The pool's opaque name for the session and request that supplied the last page.
+    channel: str | None = None
+    exchange: int | None = None
+    # Wall-clock seconds. Keeps the job's place in line across separate waits.
+    waiting_since: float | None = None
+    failed_hunts: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def bounds(self) -> "SessionProgress":
@@ -206,21 +201,6 @@ class _Envelope(StrictModel):
     payload: JsonValue
 
 
-def _resident(context: StageAttemptContext) -> str:
-    if context.resident_session_identifier is None:
-        raise ValueError("eBay session stages require a resident actor")
-    return context.resident_session_identifier
-
-
-def _peek(deps: EbaySessionStageDependencies, context: StageAttemptContext) -> EbayResident | None:
-    handle = deps.residents.peek(_resident(context))
-    if handle is None:
-        return None
-    if not isinstance(handle.value, EbayResident):
-        raise ValueError("Resident actor does not own an eBay session")
-    return handle.value
-
-
 async def _load(
     deps: EbaySessionStageDependencies, payload: SessionPhasePayload
 ) -> SessionProgress:
@@ -236,7 +216,6 @@ def _item_dependencies(deps: EbaySessionStageDependencies) -> EbayItemWorkerDepe
         directories=deps.directories,
         new_identifier=deps.new_identifier,
         proton_manager=deps.proton_manager,
-        item_network_path=deps.network_path,
         item_policy=deps.item_policy,
     )
 
@@ -247,29 +226,48 @@ def _search_dependencies(deps: EbaySessionStageDependencies) -> EbaySearchWorker
     )
 
 
-def _factory(deps: EbaySessionStageDependencies, stack_identifier: str):
-    # Capture only the immutable stack name and dependency bundle. Progress,
-    # response buffers and page arrays must not survive in this generator frame.
-    @asynccontextmanager
-    async def opened(identifier: str) -> AsyncGenerator[EbayResident]:
-        if deps.session_factory is not None:
-            async with deps.session_factory(identifier) as acquirer:
-                if not isinstance(acquirer, HttpCaptureAcquirer):
-                    raise RouteConfigurationFailure("http_acquirer_does_not_support_capture")
-                yield EbayResident(acquirer)
-        else:
-            loaded = load_configuration(deps.directories.configuration_file)
-            route, credentials, transport = decodo_wreq_stack_settings(
-                loaded, deps.directories, stack_identifier
-            )
-            acquirer = ManagedDecodoWreqAcquirer(
-                settings=route, credential_source=credentials, transport_settings=transport
-            )
-            del loaded, route, credentials, transport
-            async with acquirer.session(deps.new_identifier) as session:
-                yield EbayResident(session)
+def _work_request(progress: SessionProgress) -> EbaySearchRequest | EbayItemRequest:
+    if progress.search is not None:
+        return progress.search.request
+    assert progress.item is not None
+    return progress.item.request
 
-    return opened
+
+def _pagination_key(progress: SessionProgress) -> str:
+    return f"ebay_pagination:{progress.run_identifier}"
+
+
+_SEARCH_VERDICTS = {
+    "usable_results": Verdict.TYPICAL,
+    "empty_results": Verdict.TYPICAL,
+    "challenge": Verdict.CHALLENGED,
+}
+_ITEM_VERDICTS = {
+    EbayItemResponseKind.DETAIL: Verdict.TYPICAL,
+    EbayItemResponseKind.UNAVAILABLE: Verdict.TYPICAL,
+    EbayItemResponseKind.CHALLENGE: Verdict.CHALLENGED,
+}
+
+
+async def _report(
+    deps: EbaySessionStageDependencies, progress: SessionProgress, verdict: Verdict | None
+) -> SessionPool | None:
+    """Tell the pool what full parsing found, which its quick look could not always say."""
+
+    if progress.channel is None or progress.exchange is None:
+        return None
+    try:
+        stack = await deps.stacks.stack(_work_request(progress).stack_identifier)
+        if verdict is not None:
+            await stack.pool.report(
+                ExchangeRef(progress.channel, progress.exchange),
+                Assessment(verdict=verdict, assessor="ebay_stages"),
+            )
+    except (sqlite3.Error, ConfigurationFailure) as error:
+        # The page is already paid for. A lost opinion must not cost it.
+        _LOGGER.warning("Reporting an eBay response failed: %s", type(error).__name__)
+        return None
+    return stack.pool
 
 
 def _next(
@@ -282,33 +280,25 @@ def _next(
     records: tuple[RecordDraft, ...] = (),
     outputs: tuple[NamedOutput, ...] = (),
     child_bodies: bool = False,
+    not_before_utc_ns: int = 0,
 ) -> WaitWork:
     progress = SessionProgress.model_validate_json(progress.model_dump_json())
     identifier = deps.new_identifier()
     activity = None
     if phase == _CAPTURE:
-        attempt = (
-            progress.homepage_attempt + 1
-            if progress.phase == "homepage"
-            else progress.page_attempt + 1
-        )
         activity = network_activity_definition(
             identifier=deps.new_identifier(),
             kind=(
                 "carl",
                 "ebay",
                 "network_activity",
-                "search_homepage"
-                if progress.phase == "homepage"
-                else "item_page"
-                if progress.phase == "item"
-                else "search_page",
+                "item_page" if progress.phase == "item" else "search_page",
             ),
             operation_identifier=context.operation_identifier,
-            network_session_identifier=_resident(context),
+            network_session_identifier=progress.run_identifier,
             network_path=progress.network_path,
             ordinal=progress.page_attempt + 1 if progress.item else len(progress.pages) + 1,
-            attempt=attempt,
+            attempt=progress.page_attempt + 1,
         )
     return WaitWork(
         continuation=StageDefinition(
@@ -321,7 +311,9 @@ def _next(
                 checkpoint_identifier=None if checkpoint is None else checkpoint.record_identifier,
             ).model_dump(mode="json"),
             resources=(ResourceRequest(name="http" if phase == _CAPTURE else "cpu"),),
-            resident_session_identifier=_resident(context),
+            not_before_utc_ns=not_before_utc_ns,
+            # Set only on work that started before sessions were pooled.
+            resident_session_identifier=context.resident_session_identifier,
             network_activity=activity,
             checkpoint_inputs=(NamedInput(name=("progress",), object_identifier=identifier),)
             + (
@@ -334,7 +326,7 @@ def _next(
                 )
             ),
         ),
-        wait_kind=StageWaitKind.RESOURCE,
+        wait_kind=StageWaitKind.TIME if not_before_utc_ns else StageWaitKind.RESOURCE,
         records=(
             *records,
             *(() if checkpoint is None else checkpoint.records),
@@ -370,38 +362,117 @@ def _checkpoint_failure(error: Exception) -> TerminalFailureWork:
     )
 
 
-def _plan(progress: SessionProgress, resident: EbayResident) -> RequestPlan:
+def _plan(progress: SessionProgress, pagination: _Pagination | None) -> RequestPlan:
     if progress.item is not None:
         return ebay_item_plan(progress.item.request, network_path=progress.network_path)
     assert progress.search is not None
-    if progress.phase == "homepage":
-        plan = ebay_homepage_plan(network_path=progress.network_path)
-        if resident.homepage_requests > 0:
-            plan = plan.model_copy(
-                update={
-                    "headers": (
-                        Header(name=b"Referer", value=plan.url.encode("ascii")),
-                        Header(name=b"Sec-Fetch-Site", value=b"same-origin"),
-                    )
-                }
-            )
-        return plan
-    if (
-        progress.page_number > 1
-        and resident.pagination_token is not None
-        and resident.previous_url is not None
-    ):
+    if progress.page_number > 1 and pagination is not None:
         return ebay_fetch_plan(
             progress.search.request,
             network_path=progress.network_path,
             page_number=progress.page_number,
-            token=resident.pagination_token,
-            referer=resident.previous_url,
+            token=pagination.token,
+            referer=pagination.previous_url,
         )
     return ebay_search_plan(
         progress.search.request,
         network_path=progress.network_path,
         page_number=progress.page_number,
+    )
+
+
+class _SpendNextAttempt(Exception):
+    """An interrupted dispatch used this attempt. Continue with the next one."""
+
+
+async def _capture_page(
+    deps: EbaySessionStageDependencies,
+    context: StageAttemptContext,
+    progress: SessionProgress,
+    charge: Callable[[], Awaitable[None]],
+    planned: Callable[[RequestPlan], None],
+) -> tuple[Exchange, dict[str, JsonValue]]:
+    """Borrow a session for one page. `charge` runs just before the page is requested."""
+
+    stack = await deps.stacks.stack(_work_request(progress).stack_identifier)
+
+    def build(memo: ChannelMemo) -> PreparedRequest:
+        plan = _plan(progress, memo.get(_pagination_key(progress)))
+        planned(plan)
+        return PreparedRequest(plan)
+
+    async with stack.pool.lease(
+        LeaseRequest(
+            site="ebay",
+            page=PageKind.ITEM if progress.item is not None else PageKind.SEARCH,
+            exits=stack.exits,
+            transport=stack.transport,
+            work="pages",
+            # Item pages usually fill in history. Someone may be waiting for a search.
+            priority=(
+                LeasePriority.BACKGROUND if progress.item is not None else LeasePriority.INTERACTIVE
+            ),
+            prefer=progress.channel,
+        ),
+        setup=homepage_setup(
+            ebay_homepage_plan(network_path=progress.network_path), screening=EXIT_SCREENING
+        ),
+        maximum_wait_seconds=deps.maximum_wait_seconds,
+        waiting_since=progress.waiting_since,
+    ) as lease:
+        exchange: Exchange | None = None
+
+        async def send() -> Acquisition:
+            nonlocal exchange
+            exchange = await lease.capture(build, deps.new_identifier, before_send=charge)
+            return exchange.acquisition
+
+        assert context.network_admission is not None
+        try:
+            acquisition = await acquire_for_network_activity(send(), context.network_admission)
+        except AcquisitionFailure as error:
+            error.result["session_pool"] = lease.provenance()
+            raise
+        assert exchange is not None
+        provenance = {
+            **lease.provenance(),
+            "exchange": exchange.ref.ordinal,
+            "verdict": exchange.assessment.verdict.value,
+            "assessor": exchange.assessment.assessor,
+        }
+        acquisition.record["session_pool"] = provenance
+        return exchange, provenance
+
+
+def _wait_for_session(
+    deps: EbaySessionStageDependencies,
+    context: StageAttemptContext,
+    progress: SessionProgress,
+    error: SessionUnavailable,
+) -> WaitWork:
+    """Give the wait back to the scheduler, or give up when the site refuses every exit."""
+
+    hunting = "screening_limit" in error.reasons
+    failed_hunts = progress.failed_hunts + hunting
+    if failed_hunts >= _MAXIMUM_FAILED_HUNTS:
+        raise AcquisitionFailure(
+            "No usable eBay session could be found",
+            result={
+                "stopping_condition": "session_unavailable",
+                "failure_phase": "session_selection",
+                "session_pool": {
+                    "reasons": list(error.reasons),
+                    "hunt": error.hunt,
+                    "failed_hunts": failed_hunts,
+                },
+            },
+        )
+    return _next(
+        deps,
+        context,
+        progress.model_copy(update={"failed_hunts": failed_hunts}),
+        _CAPTURE,
+        not_before_utc_ns=0 if error.retry_at is None else int(error.retry_at * 1_000_000_000),
     )
 
 
@@ -437,31 +508,15 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                     before_attempt=context.attempt,
                     retry_budget_start_attempt=context.retry_budget_start_attempt,
                 )
-            network, retry_scope, fetch = deps.network_path, deps.retry_scope, deps.fetch_pagination
-            search_policy, item_policy = (
-                deps.search_policy or EbaySearchConfiguration(),
-                deps.item_policy or EbayItemConfiguration(),
+            request = search.request if search else item.request if item else None
+            if request is None:
+                raise ValueError("Unknown eBay work kind")
+            stack = await deps.stacks.stack(request.stack_identifier)
+            fetch = (
+                stack.fetch_pagination if deps.fetch_pagination is None else deps.fetch_pagination
             )
-            if deps.session_factory is None:
-                loaded = load_configuration(deps.directories.configuration_file)
-                request = search.request if search else item.request if item else None
-                if request is None:
-                    raise ValueError("Unknown eBay work kind")
-                route, _, transport = decodo_wreq_stack_settings(
-                    loaded, deps.directories, request.stack_identifier
-                )
-                network = route.route.network_path
-                retry_scope = cast(
-                    Literal["stack", "independent_session"], route.session_retry_scope()
-                )
-                fetch = (
-                    transport.emulation_profile == "Chrome154"
-                    and transport.emulation_platform == "Linux"
-                )
-                search_policy, item_policy = (
-                    deps.search_policy or loaded.configuration.ebay_search,
-                    deps.item_policy or loaded.configuration.ebay_item,
-                )
+            search_policy = deps.search_policy or stack.ebay_search
+            item_policy = deps.item_policy or stack.ebay_item
             if item is not None and previous_requests >= item_policy.maximum_page_attempts:
                 return TerminalFailureWork(
                     error={
@@ -477,13 +532,14 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
             progress = SessionProgress(
                 search=search,
                 item=item,
-                network_path=network,
+                network_path=stack.network_path,
                 search_policy=search_policy,
                 item_policy=item_policy,
-                retry_scope=retry_scope,
+                retry_scope=stack.retry_scope,
                 fetch_pagination=fetch,
                 run_identifier=deps.new_identifier(),
-                phase="homepage" if search else "item",
+                phase="page" if search else "item",
+                waiting_since=deps.utc_now_ns() / 1_000_000_000,
                 item_acquisitions=previous,
                 previous_item_acquisitions=previous,
                 previous_item_request_attempts=previous_requests,
@@ -521,108 +577,92 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
     async def capture(
         payload: SessionPhasePayload, context: StageAttemptContext
     ) -> StageHandlerResult:
+        # `plan` is set once the request may have been sent.
         plan: RequestPlan | None = None
+        prepared_plan: RequestPlan | None = None
         started, started_utc = perf_counter_ns(), datetime.now(UTC).isoformat()
         try:
             progress = await _load(deps, payload)
         except (KeyError, ValueError, OSError) as error:
             return _checkpoint_failure(error)
         try:
-            resident = _peek(deps, context)
-            if resident is None and progress.phase == "page":
-                # A parked/crashed incarnation lost its cookie jar and token.
-                # Bootstrap explicitly, preserving all page/request budgets.
-                if progress.homepage_attempt >= progress.search_policy.maximum_homepage_attempts:
-                    assert progress.search is not None
-                    return search_acquisition_failure_work(
-                        progress.search,
-                        context,
-                        _search_dependencies(deps),
-                        AcquisitionFailure(
-                            "Resident bootstrap budget exhausted",
-                            result={
-                                "stopping_condition": "transport_failure",
-                                "retry_scope": progress.retry_scope,
-                            },
-                        ),
-                    )
-                return _next(
-                    deps,
-                    context,
-                    progress.model_copy(update={"phase": "homepage", "bootstrap": True}),
-                    _CAPTURE,
-                )
-            request = (
-                progress.search.request
-                if progress.search
-                else progress.item.request
-                if progress.item
-                else None
-            )
-            assert request is not None
+            if progress.phase == "homepage":
+                # Recorded before pooled sessions visited the homepage themselves.
+                progress = progress.model_copy(update={"phase": "page"})
             offset = progress.previous_item_request_attempts if progress.item else 0
             maximum = (
                 progress.item_policy.maximum_page_attempts - offset
                 if progress.item
-                else progress.search_policy.maximum_homepage_attempts
-                if progress.phase == "homepage"
                 else progress.search_policy.maximum_page_attempts
             )
             identity = (
-                ("ebay", "item")
-                if progress.item
-                else ("ebay", "homepage")
-                if progress.phase == "homepage"
-                else ("ebay", "page", str(progress.page_number))
+                ("ebay", "item") if progress.item else ("ebay", "page", str(progress.page_number))
             )
-            charge = (
-                await deps.database.charge_resident_request(
-                    context,
-                    request_identity=identity,
-                    maximum_attempts=maximum,
-                    now_utc_ns=deps.utc_now_ns(),
+
+            async def charge_page() -> None:
+                nonlocal plan, progress, started, started_utc
+                charge = (
+                    await deps.database.charge_stage_request(
+                        context,
+                        request_identity=identity,
+                        maximum_attempts=maximum,
+                        now_utc_ns=deps.utc_now_ns(),
+                    )
+                    if maximum > 0
+                    else None
                 )
-                if maximum > 0
-                else None
-            )
-            progress = progress.model_copy(
-                update={
-                    "homepage_attempt" if progress.phase == "homepage" else "page_attempt": offset
-                    + (maximum if charge is None else charge.ordinal),
-                }
-            )
-            if charge is not None and not charge.newly_charged and charge.ordinal < maximum:
-                # Recovery conservatively consumes the interrupted dispatch.
-                # A new phase can spend the next recorded policy attempt; it
-                # must retain this operation and never reset the page budget.
-                return _next(deps, context, progress, _CAPTURE)
-            if charge is None or not charge.newly_charged:
-                raise AcquisitionFailure(
-                    "A previous dispatch has exhausted this request's durable budget",
-                    result={
-                        "stopping_condition": "transport_failure",
-                        "failure_phase": "uncertain_previous_dispatch",
-                        "request_identity": list(identity),
-                    },
+                progress = progress.model_copy(
+                    update={
+                        "page_attempt": offset + (maximum if charge is None else charge.ordinal)
+                    }
                 )
-            handle = await deps.residents.get_or_open(
-                _resident(context), _factory(deps, request.stack_identifier)
-            )
-            plan = _plan(progress, handle.value)
-            if progress.phase == "homepage":
-                handle.value.homepage_requests += 1
-            started, started_utc = perf_counter_ns(), datetime.now(UTC).isoformat()
+                started, started_utc = perf_counter_ns(), datetime.now(UTC).isoformat()
+                if charge is not None and not charge.newly_charged and charge.ordinal < maximum:
+                    # Recovery conservatively consumes the interrupted dispatch.
+                    # A new phase can spend the next recorded policy attempt; it
+                    # must retain this operation and never reset the page budget.
+                    raise _SpendNextAttempt
+                if charge is None or not charge.newly_charged:
+                    raise AcquisitionFailure(
+                        "A previous dispatch has exhausted this request's durable budget",
+                        result={
+                            "stopping_condition": "transport_failure",
+                            "failure_phase": "uncertain_previous_dispatch",
+                            "request_identity": list(identity),
+                        },
+                    )
+                plan = prepared_plan
+
+            def planned(value: RequestPlan) -> None:
+                nonlocal prepared_plan
+                prepared_plan = value
+
             try:
-                assert context.network_admission is not None
-                acquisition = await acquire_for_network_activity(
-                    handle.value.acquirer.capture(plan, deps.new_identifier),
-                    context.network_admission,
+                exchange, _ = await _capture_page(deps, context, progress, charge_page, planned)
+                acquisition = exchange.acquisition
+                progress = progress.model_copy(
+                    update={
+                        "channel": exchange.ref.channel,
+                        "exchange": exchange.ref.ordinal,
+                        "failed_hunts": 0,
+                    }
                 )
+            except _SpendNextAttempt:
+                return _next(deps, context, progress, _CAPTURE)
+            except SessionUnavailable as error:
+                if error.permanent:
+                    raise RouteConfigurationFailure("no_permitted_exit_group") from error
+                return _wait_for_session(deps, context, progress, error)
             except AcquisitionFailure as error:
-                retained = completed_capture_after_close_failure(error, plan=plan)
+                retained = (
+                    None
+                    if plan is None
+                    else completed_capture_after_close_failure(error, plan=plan)
+                )
                 if retained is None:
                     raise
                 acquisition = retained
+            assert plan is not None
         except (
             AcquisitionFailure,
             ConfigurationFailure,
@@ -706,7 +746,6 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                 deps.new_identifier(),
                 deps.new_identifier(),
             )
-            homepage = progress.phase == "homepage"
             failed_record = RecordDraft(
                 identifier=acquisition_identifier,
                 kind=("carl", "http", "acquisition"),
@@ -714,22 +753,18 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                 value={
                     **error.result,
                     "operation_identifier": operation_identifier,
-                    "purpose": "ebay_search_homepage" if homepage else "ebay_search_page",
+                    "purpose": "ebay_search_page",
                     "ebay_search_request": progress.search.request.model_dump(mode="json"),
                     "acquisition_stack_identifier": progress.search.request.stack_identifier,
-                    "page_number": None if homepage else progress.page_number,
-                    "page_ordinal": None if homepage else len(progress.pages) + 1,
-                    "request_attempt": progress.homepage_attempt
-                    if homepage
-                    else progress.page_attempt,
+                    "page_number": progress.page_number,
+                    "page_ordinal": len(progress.pages) + 1,
+                    "request_attempt": progress.page_attempt,
                     "search_run_record_identifier": progress.run_identifier,
                 },
             )
             child = ChildOperationDraft(
                 identifier=operation_identifier,
-                component=build_ebay_component_registry().require(
-                    COLLECT_EBAY_SEARCH_HOMEPAGE if homepage else COLLECT_EBAY_SEARCH
-                ),
+                component=build_ebay_component_registry().require(COLLECT_EBAY_SEARCH),
                 configuration={"request_plan": plan.as_json()},
                 inputs=(),
                 records=(failed_record,),
@@ -782,17 +817,12 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                 new_identifier=deps.new_identifier,
             )
             if progress.search is not None:
-                attempt = (
-                    progress.homepage_attempt
-                    if progress.phase == "homepage"
-                    else progress.page_attempt
-                )
                 child, summary = build_search_document_draft(
                     acquisition=acquisition,
                     request=progress.search.request,
                     plan=plan,
-                    page_number=None if progress.phase == "homepage" else progress.page_number,
-                    page_ordinal=None if progress.phase == "homepage" else len(progress.pages) + 1,
+                    page_number=progress.page_number,
+                    page_ordinal=len(progress.pages) + 1,
                     search_run_identifier=progress.run_identifier,
                     operation_identifier=deps.new_identifier(),
                     new_identifier=deps.new_identifier,
@@ -800,12 +830,11 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                     ended_at_utc=datetime.now(UTC).isoformat(),
                     duration_ns=perf_counter_ns() - started,
                     artifacts=checkpoint.artifacts,
-                    request_attempt=attempt,
+                    request_attempt=progress.page_attempt,
                 )
                 updated = {
                     "acquisition_identifier": summary["acquisition_record_identifier"],
                     "acquisition_summary": summary,
-                    "homepage_attempt" if progress.phase == "homepage" else "page_attempt": attempt,
                 }
                 if progress.pagination is not None and any(
                     header.name.lower() == b"x-pl-config" for header in plan.headers
@@ -814,6 +843,11 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                         **progress.pagination,
                         "mode": "fetch",
                         "fetch_pages": int(progress.pagination["fetch_pages"]) + 1,
+                    }
+                elif progress.fetch_pagination and progress.page_number > 1:
+                    updated["pagination"] = {
+                        "fallback_reason": "session_changed",
+                        **(progress.pagination or {}),
                     }
                 outcome = _next(
                     deps,
@@ -873,6 +907,11 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                     extracted is not None
                     and extracted.classification == EbayItemResponseKind.CHALLENGE
                 )
+                await _report(
+                    deps,
+                    progress,
+                    None if extracted is None else _ITEM_VERDICTS.get(extracted.classification),
+                )
                 if blocked and progress.page_attempt < progress.item_policy.maximum_page_attempts:
                     return _next(deps, context, progress, _CAPTURE)
                 outcome = complete_item_collection(
@@ -916,11 +955,6 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                         "homepage": {**summary, "attempts": list(attempts)},
                     }
                 )
-                if (
-                    summary["http_status"] == 403
-                    and progress.homepage_attempt < progress.search_policy.maximum_homepage_attempts
-                ):
-                    return _next(deps, context, progress, _CAPTURE)
                 return _next(
                     deps,
                     context,
@@ -962,6 +996,8 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
             attempts = (*progress.page_attempts, _attempt_summary(page, progress.page_attempt))
             classification = page.get("response_classification")
             kind = classification.get("kind") if isinstance(classification, dict) else None
+            pool = await _report(deps, progress, _SEARCH_VERDICTS.get(str(kind)))
+            memo = None if pool is None or progress.channel is None else pool.memo(progress.channel)
             if (
                 kind == "challenge" or page.get("http_status") in {403, 429}
             ) and progress.page_attempt < progress.search_policy.maximum_page_attempts:
@@ -989,25 +1025,24 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
             elif type(next_page) is not int or next_page != progress.page_number + 1:
                 stop = "invalid_next_page"
             if stop is None:
-                resident = _peek(deps, context)
                 pagination = progress.pagination
-                if progress.fetch_pagination and resident is not None:
+                if progress.fetch_pagination and memo is not None:
+                    assert pagination is not None
+                    key = _pagination_key(progress)
+                    current: _Pagination | None = memo.pop(key, None)
                     url = acquisition.record.get("effective_url")
-                    if isinstance(url, str) and is_ebay_search_url(url):
-                        resident.previous_url = url
-                        if len(pages) == 1:
-                            try:
-                                resident.pagination_token = ebay_pagination_token(html)
-                            except ValueError as error:
-                                assert pagination is not None
-                                pagination = {**pagination, "fallback_reason": str(error)}
-                    else:
-                        resident.previous_url = resident.pagination_token = None
-                        assert pagination is not None
+                    if not isinstance(url, str) or not is_ebay_search_url(url):
                         pagination = {
                             **pagination,
                             "fallback_reason": "previous_page_not_ebay_search",
                         }
+                    elif current is not None:
+                        memo[key] = _Pagination(current.token, url)
+                    elif len(pages) == 1:
+                        try:
+                            memo[key] = _Pagination(ebay_pagination_token(html), url)
+                        except ValueError as error:
+                            pagination = {**pagination, "fallback_reason": str(error)}
                 return StagePublication(
                     _next(
                         deps,
@@ -1025,6 +1060,8 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
                     ),
                     (child,),
                 )
+            if memo is not None:
+                memo.pop(_pagination_key(progress), None)
             finalized, final_summary = build_search_finalization_draft(
                 request=progress.search.request,
                 search_run_identifier=progress.run_identifier,
@@ -1068,7 +1105,7 @@ def build_ebay_session_stage_registry(deps: EbaySessionStageDependencies) -> Sta
             operation_identifier=operation,
             kind=_PREPARE,
             resources=(ResourceRequest(name="cpu"),),
-        ).model_copy(update={"resident_session_identifier": work.identifier})
+        )
 
     item_component = build_ebay_item_worker_registry(_item_dependencies(deps)).handlers[0].component
     return StageHandlerRegistry(

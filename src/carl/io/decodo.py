@@ -162,12 +162,15 @@ def _sticky_proxy(
     credentials: DecodoCredentials,
     provider_session_identifier: str,
     session_duration_minutes: int,
+    *,
+    lock_address: bool = False,
 ) -> httpx.Proxy:
     sticky_username, password = _sticky_proxy_credentials(
         route,
         credentials,
         provider_session_identifier,
         session_duration_minutes,
+        lock_address=lock_address,
     )
     return httpx.Proxy(route.endpoint.url, auth=(sticky_username, password))
 
@@ -177,11 +180,16 @@ def _sticky_proxy_credentials(
     credentials: DecodoCredentials,
     provider_session_identifier: str,
     session_duration_minutes: int,
+    *,
+    lock_address: bool = False,
 ) -> tuple[str, str]:
+    """Name the session. A locked one fails when its address goes, instead of changing it."""
+
     password = credentials.proxy_password.get_secret_value()
     username = route.proxy_username
     if not password or any(
-        part in username for part in ("-country-", "-session-", "-sessionduration-")
+        part in username
+        for part in ("-country-", "-session-", "-session_iplock-", "-sessionduration-")
     ):
         raise RouteConfigurationFailure("invalid_decodo_credentials")
     if route.product is DecodoProduct.DATACENTER_PROXY:
@@ -194,8 +202,9 @@ def _sticky_proxy_credentials(
         or not provider_session_identifier.isascii()
     ):
         raise RouteConfigurationFailure("invalid_decodo_session_identifier")
+    parameter = "session_iplock" if lock_address else "session"
     sticky_username = (
-        f"user-{username}-country-{route.country_code}-session-{provider_session_identifier}"
+        f"user-{username}-country-{route.country_code}-{parameter}-{provider_session_identifier}"
         f"-sessionduration-{session_duration_minutes}"
     )
     return sticky_username, password
@@ -438,10 +447,12 @@ class DecodoSessionManager:
         client_factory: DecodoClientFactory = _default_client_factory,
         provider_session_factory: Callable[[], str] = _provider_session_identifier,
         port_choice: Callable[[Sequence[int]], int] = secrets.choice,
+        lock_address: bool = False,
     ):
         self.client_factory = client_factory
         self.provider_session_factory = provider_session_factory
         self.port_choice: Callable[[Sequence[int]], int] = port_choice
+        self.lock_address = lock_address
 
     @asynccontextmanager
     async def open(
@@ -464,6 +475,7 @@ class DecodoSessionManager:
                 credentials,
                 self.provider_session_factory(),
                 settings.session_duration_minutes,
+                lock_address=self.lock_address,
             )
             client = self.client_factory(proxy=proxy, verify=True)
             session = ManagedDecodoSession(
@@ -703,6 +715,7 @@ class ManagedDecodoWreqAcquirer:
         client_factory: WreqClientFactory | None = None,
         provider_session_factory: Callable[[], str] = _provider_session_identifier,
         port_choice: Callable[[Sequence[int]], int] = secrets.choice,
+        lock_address: bool = False,
     ):
         self.settings = settings
         self.credential_source = credential_source
@@ -710,6 +723,7 @@ class ManagedDecodoWreqAcquirer:
         self.client_factory = client_factory
         self.provider_session_factory = provider_session_factory
         self.port_choice = port_choice
+        self.lock_address = lock_address
 
     @asynccontextmanager
     async def session(
@@ -726,6 +740,7 @@ class ManagedDecodoWreqAcquirer:
                 credentials,
                 self.provider_session_factory(),
                 settings.session_duration_minutes,
+                lock_address=self.lock_address,
             )
             session_identifier = new_identifier()
             started_at_utc = datetime.now(UTC).isoformat()
@@ -797,6 +812,7 @@ class ManagedDecodoWreqAcquirer:
                 credentials,
                 provider_session_identifier,
                 settings.session_duration_minutes,
+                lock_address=self.lock_address,
             )
             active_observation = _wreq_session_observation(
                 settings=settings,
