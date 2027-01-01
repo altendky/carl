@@ -150,21 +150,18 @@ Omit `port_end` to use one fixed port, or specify an explicit `endpoint.ports` l
 instead of a range. A new session makes a new selection, which can repeat a port.
 Install this version and restart workers and MCP before adding the new settings;
 older configuration parsers reject them.
-Search pages retry challenges and HTTP 403/429 responses in the same session, up to
-seven total attempts per page. A homepage 403 gets one retry before search continues,
-even if the homepage remains blocked. Each attempt retains its acquisition evidence.
-The optional `[ebay_search]` section above shows the defaults: no added waits between
-homepage, search, pagination or retry requests. Set the holdoff bounds to `4.0` and
-`8.0` to restore random 4–8 second waits. Transport failures still use the worker's
-existing retry policy; blocked runs that exhaust page attempts retain the shared
-cooldown and fresh-session retries.
-Item pages use the separate optional `[ebay_item]` settings. Blocked responses retry
-in the same session with no added wait by default, up to seven total HTTP responses
-per item work item, including responses retained by earlier attempts. Exhausting
-that budget stops the item job instead of scheduling another 40-minute recovery.
-Each response retains its acquisition evidence. Set the item holdoff bounds above
-zero to add waits between blocked-response retries. Workers reload these settings
-between jobs; installing the new retry implementation requires restarting workers.
+eBay searches and item pages share pooled sessions. A new session visits the homepage
+first, and one refused there twice is replaced before anything else is requested. Search
+pages retry challenges and HTTP 403/429 responses, up to seven total attempts per page. A
+page gets three tries in one session before moving to another. Each attempt retains its acquisition evidence, with a summary of how its session
+was found. Transport failures still use the worker's existing retry policy; blocked runs
+that exhaust page attempts retain the fresh-session retries.
+Item pages use the separate optional `[ebay_item]` settings, also with up to seven total
+HTTP responses per item work item, including responses retained by earlier attempts.
+Exhausting that budget stops the item job instead of scheduling another recovery.
+`maximum_homepage_attempts` and the holdoff bounds are still accepted but no longer have an
+effect. [Session pool limits](#session-pool-limits) control the waits instead. Workers
+reload these settings between jobs; installing this version requires restarting workers.
 Existing transports explicitly selecting `chrome_153` retain that profile and its
 default platform. After updating Carl and restarting its workers and MCP clients,
 change their `emulation_profile` to `chrome_154` to select the new profile. The
@@ -316,6 +313,67 @@ searches use one requested sticky session per attempt and fresh sessions for
 independent attempts. Neither policy guarantees the provider's exit remains
 healthy. An explicit Proton route is real Proton; no automatic fallback changes
 providers. Optional adapters are not all wired into every production workflow.
+
+### Decodo ports and sessions
+
+Whether the port matters depends on the product. Decodo's pages were read on 2026-12-28.
+
+| | Datacenter | Mobile and residential |
+| --- | --- | --- |
+| Host | `dc.decodo.com` | `gate.decodo.com` |
+| Chooses the address | The port | The session name in the username |
+| Rotating ports | 10000, a new address per request | 7000 and 10000, without a session name |
+| Fixed ports | 10001-63000, one address each | 10001-49999, without a session name |
+| Lifetime | Until changed or "the session ends"; no time is given | 10 minutes by default, at most 1440 |
+| Username controls Carl sends | Country | Country, `session`, `sessionduration` |
+
+For mobile and residential, a session name and a fixed port are alternative ways to
+keep an address. Decodo's session examples use rotating ports: 7000 or 10000. Carl sends
+a session name and also picks a port from the configured range. Decodo does not document
+that combination. On 2026-12-29 a 10-request check found that one mobile session name kept
+its address on different ports, with and without the address lock, so the name alone
+chose it. On the datacenter product, the port alone chose the address.
+
+A mobile or residential address can change early if its device goes offline. With
+`session-<name>`, Decodo silently assigns another address. With
+`session_iplock-<name>-sessionduration-<minutes>` it returns status 502 instead. Pooled
+sessions use the lock. Other connections do not.
+
+Decodo documentation:
+
+- [Datacenter session types and ports](https://help.decodo.com/docs/datacenter-pay-per-gb-proxy-session-types)
+- [Mobile endpoints and ports](https://help.decodo.com/docs/mobile-proxy-endpoints-and-ports)
+- [Mobile sticky sessions and IP lock](https://help.decodo.com/docs/mobile-proxy-custom-sticky-sessions)
+- [Mobile username parameters](https://help.decodo.com/docs/mobile-proxy-advanced-parameters)
+- [Residential endpoints and ports](https://help.decodo.com/docs/residential-proxy-endpoints-and-ports)
+- [Residential sticky sessions](https://help.decodo.com/docs/residential-proxy-custom-sticky-sessions)
+
+### Session pool limits
+
+`carl direct-search` and the workers' eBay searches and item pages borrow sessions from one
+pool, shared by all of the user's Carl processes. Its limits have built-in defaults. This
+optional section changes them:
+
+```toml
+[session_pool]
+maximum_requests = 15
+
+[session_pool.maximum_exit_group_requests]
+decodo_mobile = 10
+
+[[session_pool.limits]]
+site = "ebay"
+work = "pages"
+sessions = { start = 2, maximum = 12 }
+gap_seconds = [2, 5]
+rest_after = 20
+rest_seconds = [60, 120]
+refusals_before_replacing = 3
+```
+
+A `limits` entry replaces every built-in setting for that site and kind of work. The
+[design](session-pool-design.md#limits) explains each limit. Processes sharing the pool
+should use the same configuration, since each applies the limits it has read.
 
 ## Start workers and connect MCP
 

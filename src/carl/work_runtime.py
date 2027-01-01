@@ -40,7 +40,11 @@ from carl.ebay_refresh_workers import (
     EbayRefreshWorkerDependencies,
     build_ebay_refresh_worker_registry,
 )
-from carl.ebay_session_stages import EbaySessionStageDependencies
+from carl.ebay_session_stages import (
+    EBAY_CAPTURE_STAGE_KIND,
+    EBAY_PAGE_WORK_KINDS,
+    EbaySessionStageDependencies,
+)
 from carl.ebay_workers import EbaySearchWorkerDependencies, build_ebay_worker_registry
 from carl.facebook_analysis_stages import build_facebook_analysis_stage_registry
 from carl.facebook_analysis_workers import (
@@ -62,11 +66,12 @@ from carl.io.claude import ClaudeCli
 from carl.io.connectivity import ConnectivityMonitor
 from carl.io.cpu_work_stages import build_cpu_work_stage_registry
 from carl.io.dataset_setup import DatasetSetupEngine
+from carl.io.decodo_pool import DecodoStacks
 from carl.io.execution_owner import ExecutionOwnerLease
 from carl.io.logical_phase import current_resident_identity
 from carl.io.logical_residents import LogicalResidentPool
 from carl.io.logical_runtime import LogicalRuntime
-from carl.io.logical_scheduler import LogicalScheduler
+from carl.io.logical_scheduler import SESSION_POOL_RESOURCE, LogicalScheduler
 from carl.io.marketplace_timing_retirement import retire_marketplace_timing
 from carl.io.native_routing_pool import managed_local_persistent_resources
 from carl.io.paths import CarlDirectories, user_directories
@@ -134,6 +139,11 @@ class RuntimeComposition:
     ) = None
     dispatch_gate: anyio.Event | None = None
     runtime_ready: Callable[[LogicalRuntime], None] | None = None
+
+
+# Enough waiting to use every session a site allows. The rest stay with the scheduler, which
+# can reorder them, and so cannot crowd out other work.
+_MAXIMUM_POOLED_STAGES = 16
 
 
 async def prepare_worker_constraints(database: Database, repository_root: Path) -> None:
@@ -453,7 +463,7 @@ async def _managed_owned_worker_pool(
     manager = current_resource_manager()
     assert manager is not None
     scheduler = LogicalScheduler(
-        manager.capacities,
+        {**manager.capacities, SESSION_POOL_RESOURCE: _MAXIMUM_POOLED_STAGES},
         unmetered_resources=frozenset({"cpu"}),
         utc_now_ns=scheduling_now,
     )
@@ -469,12 +479,13 @@ async def _managed_owned_worker_pool(
         )
     )
     policy = StagePolicy(monitor)
+    stacks = DecodoStacks(directories)
     session_registry = build_session_stage_registry(
         facebook=FacebookSessionStageDependencies(
             database, directories, _identifier, proton_manager, residents
         ),
         ebay=EbaySessionStageDependencies(
-            database, directories, _identifier, proton_manager, residents
+            database, directories, _identifier, proton_manager, stacks
         ),
     )
     stage_registries = (
@@ -552,7 +563,11 @@ async def _managed_owned_worker_pool(
         initial_resources=tuple(
             (adapter.capability, adapter.initial_resources or ()) for adapter in stages.adapters
         ),
-        resident_capabilities=tuple(adapter.capability for adapter in session_registry.adapters),
+        resident_capabilities=tuple(
+            adapter.capability
+            for adapter in session_registry.adapters
+            if adapter.capability.kind not in EBAY_PAGE_WORK_KINDS
+        ),
         resident_state_bytes=residents.state_bytes,
     )
 
@@ -597,6 +612,7 @@ async def _managed_owned_worker_pool(
         utc_now_ns=scheduling_now,
         dataset_terminal=finish_dataset,
         phase_available=phase_available,
+        pooled_stage_kinds=frozenset({EBAY_CAPTURE_STAGE_KIND}),
     )
     failure_context.worker_identifier = logical.owner_identifier
     if composition is not None and composition.runtime_ready is not None:
@@ -604,6 +620,7 @@ async def _managed_owned_worker_pool(
     async with (
         managed_local_persistent_resources(manager, scheduler),
         proton_manager,
+        stacks.managed(),
         anyio.create_task_group() as provider_tasks,
     ):
         proton_manager.watcher_task_group = provider_tasks

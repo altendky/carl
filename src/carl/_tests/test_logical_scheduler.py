@@ -14,7 +14,12 @@ from carl.core.fair_scheduling import FAIR_AGING_NS, SchedulingContext, Scheduli
 from carl.core.resources import ResourceRequest
 from carl.io.execution_owner import ExecutionOwnerLease
 from carl.io.local_resources import PhysicalCleanupUncertain, local_execution_resources
-from carl.io.logical_scheduler import LogicalScheduler, LogicalTask, release_current_resources
+from carl.io.logical_scheduler import (
+    SESSION_POOL_RESOURCE,
+    LogicalScheduler,
+    LogicalTask,
+    release_current_resources,
+)
 from carl.io.resource_permits import run_cpu
 
 pytestmark = pytest.mark.anyio
@@ -66,6 +71,40 @@ async def test_fixed_work_fills_both_vectors_with_bounded_phase_tasks() -> None:
             await scheduler.wait_idle()
     assert len(calls) == 60
     assert peak == {"cpu": 2, "http": 2}
+
+
+async def test_session_pool_phases_neither_use_nor_wait_for_http_capacity() -> None:
+    scheduler = LogicalScheduler({"http": 1, SESSION_POOL_RESOURCE: 2})
+    released = anyio.Event()
+    started: set[str] = set()
+
+    def phase(identifier: str, *resources: str) -> LogicalTask:
+        async def run() -> None:
+            started.add(identifier)
+            await released.wait()
+
+        return LogicalTask(
+            identifier,
+            tuple(ResourceRequest(name=name) for name in resources),
+            SchedulingContext(root_request_identifier=identifier),
+            run,
+            time_ns(),
+        )
+
+    for index in range(3):
+        scheduler.submit(phase(f"pooled-{index}", "http", SESSION_POOL_RESOURCE))
+    for index in range(2):
+        scheduler.submit(phase(f"http-{index}", "http"))
+    async with scheduler.managed():
+        with anyio.fail_after(3):
+            while scheduler.running_count < 3:
+                await anyio.sleep(0.001)
+            await anyio.wait_all_tasks_blocked()
+            assert scheduler.occupied == {"http": 1, SESSION_POOL_RESOURCE: 2}
+            assert sum(name.startswith("pooled") for name in started) == 2
+            released.set()
+            await scheduler.wait_idle()
+    assert len(started) == 5 and scheduler.occupied == {}
 
 
 async def test_prefill_pause_preserves_burst_choice_across_async_intake() -> None:
