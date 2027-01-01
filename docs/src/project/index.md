@@ -11,6 +11,15 @@ the separate MCP and worker processes, and routine operation.
 The [review workspace design](review-workspaces.md) describes durable agent
 review batches, explicit decisions, reusable overlapping worksets, and frozen
 selection snapshots layered over the composed listing projection.
+The [marketplace session approaches](marketplace-session-approaches.md) page
+maps the session strategies (direct `wreq`, browser cookie handoff, scripted
+browser, human-driven Chrome over transparent namespace routing, and the pool)
+and how to name and re-dial Decodo exits.
+The [search session reference](search-session-reference.md) records dated
+Decodo mobile, cookie handoff, and browser fingerprint experiments for eBay,
+Amazon, Reverb, and Facebook.
+The [network session pool design](session-pool-design.md) proposes shared management
+of cookies, exits, and live marketplace sessions.
 
 Facebook Marketplace and eBay have source-specific acquisition and extraction
 adapters. Operation, provenance, artifact, storage, and review interfaces are

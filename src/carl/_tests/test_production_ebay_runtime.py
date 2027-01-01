@@ -1,4 +1,4 @@
-"""Real production discovery and resident admission drive eBay's phased collectors."""
+"""Real production discovery and pooled sessions drive eBay's phased collectors."""
 
 # Reuse offline transport fixtures while inspecting persisted ownership fences.
 # pyright: reportPrivateUsage=false
@@ -61,10 +61,8 @@ def _install(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sessions: _Session
             facebook=facebook,
             ebay=replace(
                 ebay,
-                session_factory=sessions,
-                search_policy=EbaySearchConfiguration(
-                    maximum_homepage_attempts=2, maximum_page_attempts=2
-                ),
+                stacks=sessions,
+                search_policy=EbaySearchConfiguration(maximum_page_attempts=2),
                 item_policy=EbayItemConfiguration(maximum_page_attempts=2),
                 fetch_pagination=True,
             ),
@@ -149,16 +147,21 @@ async def _completed(database: Database, identifier: str) -> dict[str, JsonValue
 
 
 @pytest.mark.parametrize("item", (False, True))
-async def test_production_dispatch_starts_one_resident_and_preserves_request_budgets(
+async def test_production_dispatch_reuses_sessions_and_preserves_request_budgets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, item: bool
 ) -> None:
     responses: list[tuple[bytes, int] | AcquisitionFailure] = (
-        [(b"<title>Pardon Our Interruption</title>", 403), (_item_html(), 200)]
+        [
+            (b"home", 200),
+            (b"<title>Pardon Our Interruption</title>", 403),
+            (b"home", 200),
+            (_item_html(), 200),
+        ]
         if item
         else [
-            (b"blocked", 403),
             (b"home", 200),
             (b"blocked", 403),
+            (b"home", 200),
             (_html(next_page=True), 200),
             (_html(2), 200),
         ]
@@ -167,15 +170,20 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
     observed = _install(monkeypatch, tmp_path, sessions)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         definition = await _enqueue(database, item=item)
-        async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,)
+        async with (
+            sessions.managed(),
+            work_runtime.managed_worker_pool(
+                database, tmp_path, eligible_identifiers=(definition.identifier,)
+            ),
         ):
             work = await _completed(database, definition.identifier)
         assert work["attempt"] == 1
-        assert len(sessions.clients) == 1 and sessions.clients[0].closed
+        # The refused page moves to another session, and the second page stays on it.
+        assert [len(client.plans) for client in sessions.clients] == [2, 2 if item else 3]
+        assert all(client.closed for client in sessions.clients)
         assert not sessions.responses
-        plans = sessions.clients[0].plans
-        assert len(plans) == (2 if item else 5)
+        plans = sessions.page_plans
+        assert len(plans) == (2 if item else 3)
         if not item:
             assert any(
                 header.name == b"x-pl-config" and header.value == b"resident-pagination-token"
@@ -185,11 +193,10 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
         snapshot = await runtime.storage.load(definition.identifier)
         assert snapshot is not None and snapshot.state == "completed"
         operation = snapshot.execution.operation_identifier
-        resident = definition.identifier
-        assert observed.opened == observed.retired == [(definition.identifier, operation, resident)]
+        assert observed.opened == observed.retired == []
         assert runtime.residents.active_count == 0 and runtime.scheduler.occupied == {}
         assert len(observed.phases) == 1 + 2 * len(plans)
-        assert all(phase.resident_session_identifier == resident for phase in observed.phases)
+        assert all(phase.resident_session_identifier is None for phase in observed.phases)
         async with database._connections.reader() as connection:
             for table in (
                 "resident_sessions",
@@ -213,7 +220,7 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
             assert all(
                 charge[2] == 2 and json.loads(str(charge[0]))[0] == operation for charge in charges
             )
-            assert [charge[1] for charge in charges] == ([1, 2] if item else [1, 2, 1, 2, 1])
+            assert [charge[1] for charge in charges] == ([1, 2] if item else [1, 2, 1])
             activities = await (
                 await connection.execute(
                     "SELECT network_session_identifier,state FROM network_activities WHERE operation_id=?",
@@ -248,22 +255,21 @@ async def test_production_dispatch_starts_one_resident_and_preserves_request_bud
             assert isinstance(extraction, str)
             assert (await database.work(extraction))["state"] == "pending"
         # Reopening the real dispatcher cannot rerun completed work or its excluded followups.
-        async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,)
+        async with (
+            sessions.managed(),
+            work_runtime.managed_worker_pool(
+                database, tmp_path, eligible_identifiers=(definition.identifier,)
+            ),
         ):
             await anyio.sleep(0.1)
-        assert len(sessions.clients) == 1
+        assert len(sessions.clients) == 2
 
 
 @pytest.mark.parametrize("item", (False, True))
-async def test_production_runtime_reentry_rebinds_resident_without_resetting_dispatch_charge(
+async def test_production_runtime_reentry_opens_a_session_without_resetting_dispatch_charge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, item: bool
 ) -> None:
-    sessions = _Sessions(
-        [(_item_html(), 200), (_item_html(), 200)]
-        if item
-        else [(b"home", 200), (b"home", 200), (_html(), 200)]
-    )
+    sessions = _Sessions([(b"home", 200), (_item_html() if item else _html(), 200)] * 2)
     observed = _install(monkeypatch, tmp_path, sessions)
     original = ebay_stages.checkpoint_acquisition
     captured = anyio.Event()
@@ -281,22 +287,28 @@ async def test_production_runtime_reentry_rebinds_resident_without_resetting_dis
     monkeypatch.setattr(ebay_stages, "checkpoint_acquisition", pause_after_capture)
     async with Database.managed(tmp_path / "carl.sqlite3", initialize=True) as database:
         definition = await _enqueue(database, item=item)
-        async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,)
+        async with (
+            sessions.managed(),
+            work_runtime.managed_worker_pool(
+                database, tmp_path, eligible_identifiers=(definition.identifier,)
+            ),
         ):
             with anyio.fail_after(20):
                 await captured.wait()
         assert len(sessions.clients) == 1 and sessions.clients[0].closed
-        async with work_runtime.managed_worker_pool(
-            database, tmp_path, eligible_identifiers=(definition.identifier,)
+        async with (
+            sessions.managed(),
+            work_runtime.managed_worker_pool(
+                database, tmp_path, eligible_identifiers=(definition.identifier,)
+            ),
         ):
             work = await _completed(database, definition.identifier)
         assert work["attempt"] == 1
         assert len(sessions.clients) == 2 and all(client.closed for client in sessions.clients)
         assert not sessions.responses
-        assert len(observed.opened) == len(observed.retired) == 2
-        assert observed.opened == observed.retired
-        assert observed.opened[0] == observed.opened[1]
+        assert observed.opened == observed.retired == []
+        snapshot = await observed.runtimes[-1].storage.load(definition.identifier)
+        assert snapshot is not None
         assert all(
             runtime.residents.active_count == 0 and runtime.scheduler.occupied == {}
             for runtime in observed.runtimes
@@ -312,10 +324,14 @@ async def test_production_runtime_reentry_rebinds_resident_without_resetting_dis
             dispatches = [
                 row
                 for row in charges
-                if json.loads(str(row[0]))[1] == ["ebay", "item" if item else "homepage"]
+                if json.loads(str(row[0]))[1]
+                == (["ebay", "item"] if item else ["ebay", "page", "1"])
             ]
             assert [row[1] for row in dispatches] == [1, 2]
-            assert all(json.loads(str(row[0]))[0] == observed.opened[0][1] for row in dispatches)
+            assert all(
+                json.loads(str(row[0]))[0] == snapshot.execution.operation_identifier
+                for row in dispatches
+            )
             assert await (
                 await connection.execute("SELECT count(*) FROM resident_request_charges")
             ).fetchone() == (0,)

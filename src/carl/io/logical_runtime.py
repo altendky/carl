@@ -33,7 +33,7 @@ from carl.io.logical_execution_storage import LogicalExecutionStorage
 from carl.io.logical_phase import LogicalPhaseHooks
 from carl.io.logical_residents import LogicalResidentPool
 from carl.io.logical_runner import LogicalRunner
-from carl.io.logical_scheduler import LogicalScheduler, LogicalTask
+from carl.io.logical_scheduler import SESSION_POOL_RESOURCE, LogicalScheduler, LogicalTask
 from carl.io.logical_status import LogicalStatusPublisher
 from carl.io.resident_sessions import ResidentStateLimitExceeded
 from carl.io.resource_permits import ResourceLeaseLost
@@ -217,6 +217,8 @@ class LogicalRuntime:
     durable_phase: Callable[[StageDefinition], bool] | None = None
     dataset_terminal: Callable[[str, str, str], Awaitable[None]] | None = None
     phase_available: Callable[[StageDefinition], bool] | None = None
+    # Stages whose network requests are limited by the session pool.
+    pooled_stage_kinds: frozenset[tuple[str, ...]] = frozenset()
     eligible_identifiers: tuple[str, ...] | None = None
     utc_now_ns: Callable[[], int] = time_ns
     poll_seconds: float = 0.25
@@ -315,8 +317,13 @@ class LogicalRuntime:
         )
 
     def _scheduled(self, entry: _Entry) -> LogicalTask:
+        task = entry.runner.scheduled()
+        resources = task.resources
+        if entry.runner.definition.kind in self.pooled_stage_kinds:
+            resources = (*resources, ResourceRequest(name=SESSION_POOL_RESOURCE))
         return replace(
-            entry.runner.scheduled(),
+            task,
+            resources=resources,
             run=lambda: self._run(entry),
             on_cancel=lambda: self._cancel(entry),
             blocked=self._blocked(entry),
@@ -413,7 +420,10 @@ class LogicalRuntime:
         prefill = max(
             16,
             self.scheduler.metadata_count
-            + sum(self.scheduler.capacities.get(name, 0) for name in ("cpu", "http", "analysis")),
+            + sum(
+                self.scheduler.capacities.get(name, 0)
+                for name in ("cpu", "http", "analysis", SESSION_POOL_RESOURCE)
+            ),
         )
         represented = tuple(
             (lane_for(task.resources), task.scheduling)

@@ -6,6 +6,7 @@ python = ["3.13.18", "3.14.11"]
 uv = "0.14.0"
 "pipx:pre-commit" = "4.7.0"
 "cargo:lychee" = "0.25.0"
+"conda:xorg-xvfb-server" = "21.1.26"
 
 [tasks.check]
 description = "Run formatting, lint, type checks, and tests"
