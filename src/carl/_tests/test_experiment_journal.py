@@ -1,5 +1,6 @@
 """Tests for the standalone experiment observation journal."""
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -15,10 +17,12 @@ from carl.core.experiment_journal import (
     ClientProfile,
     ExitRecipe,
     OutcomeObservation,
+    merge_cdp_cookie_metadata,
 )
 from carl.io.experiment_journal import (
     _SCHEMA_VERSION,
     ActivityJournalStore,
+    fetch_cdp_cookies,
     open_journal_readonly,
 )
 
@@ -939,3 +943,99 @@ def test_v5_cookie_attributes_hash_continuity_and_null_meaning(tmp_path: Path) -
         with pytest.raises(ValueError):
             store.record_cookie_attributes("missing-jar", [], source="bad")
         assert store._connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+class _FakeCdpSession:
+    def __init__(self, cookies: list[dict[str, Any]]) -> None:
+        self._cookies = cookies
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def send(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((method, params))
+        return {"cookies": self._cookies}
+
+
+def test_cdp_partition_key_metadata_into_journal(tmp_path: Path) -> None:
+    base_cookies = [
+        cookie("s1", "v1", domain=".ebay.com", sameSite="Lax"),
+        cookie("s2", "v2", domain="ebay.com"),
+        cookie("s3", "v3", domain="www.ebay.com"),
+    ]
+    cdp_cookies = [
+        {
+            "name": "s1",
+            "domain": ".ebay.com",
+            "path": "/",
+            "partitionKey": {"topLevelSite": "https://www.ebay.com", "hasCrossSiteAncestor": False},
+            "sameSite": "None",
+        },
+        {
+            "name": "s2",
+            "domain": ".ebay.com",
+            "path": "/",
+            "partitionKey": {"topLevelSite": "https://other.example", "hasCrossSiteAncestor": True},
+            "sameSite": "None",
+        },
+        {
+            "name": "s3",
+            "domain": ".ebay.com",
+            "path": "/",
+            "partitionKey": {"topLevelSite": "https://other.example", "hasCrossSiteAncestor": True},
+        },
+    ]
+    fake = _FakeCdpSession(cdp_cookies)
+    all_cookies = asyncio.run(fetch_cdp_cookies(fake))
+    url_cookies = asyncio.run(fetch_cdp_cookies(fake, urls=["https://www.ebay.com/"]))
+    assert all_cookies == cdp_cookies and url_cookies == cdp_cookies
+    assert fake.calls == [
+        ("Network.getCookies", {}),
+        ("Network.getCookies", {"urls": ["https://www.ebay.com/"]}),
+    ]
+
+    merged = merge_cdp_cookie_metadata(base_cookies, all_cookies)
+    assert all("partitionKey" not in original for original in base_cookies)
+    assert merged[0]["partitionKey"] == cdp_cookies[0]["partitionKey"]
+    assert merged[0]["sameSite"] == "Lax"
+    assert merged[1]["partitionKey"] == cdp_cookies[1]["partitionKey"]
+    assert merged[1]["sameSite"] == "None"
+    assert "partitionKey" not in merged[2]
+
+    db = private_dir(tmp_path) / "journal.sqlite3"
+    with ActivityJournalStore(db) as store:
+        act_id = store.record_activity(
+            "wreq_search",
+            exit=make_recipe(),
+            client=make_client(),
+            input_jars=[[]],
+            output_jar=base_cookies,
+            exit_ip="99.130.242.100",
+            outcome=OutcomeObservation(
+                classification="usable_results", http_status=200, worked=True
+            ),
+        )
+        row = store._connection.execute(
+            "SELECT output_jar_id FROM activities WHERE id=?", (act_id,)
+        ).fetchone()
+        jar_id = row["output_jar_id"]
+        sha_before = store._connection.execute(
+            "SELECT content_sha256 FROM cookie_jars WHERE id=?", (jar_id,)
+        ).fetchone()[0]
+
+        assert store.record_cookie_attributes(jar_id, merged, source="cdp-test") == 3
+        attrs = {
+            r["name"]: r
+            for r in store._connection.execute(
+                "SELECT name, same_site, partition_key FROM jar_cookie_attributes WHERE jar_id=?",
+                (jar_id,),
+            ).fetchall()
+        }
+        sha_after = store._connection.execute(
+            "SELECT content_sha256 FROM cookie_jars WHERE id=?", (jar_id,)
+        ).fetchone()[0]
+
+    assert sha_after == sha_before
+    assert attrs["s1"]["same_site"] == "Lax"
+    assert json.loads(attrs["s1"]["partition_key"]) == cdp_cookies[0]["partitionKey"]
+    assert attrs["s2"]["same_site"] == "None"
+    assert json.loads(attrs["s2"]["partition_key"]) == cdp_cookies[1]["partitionKey"]
+    assert attrs["s3"]["partition_key"] is None

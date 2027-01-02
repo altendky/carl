@@ -49,6 +49,7 @@ from uuid import uuid4
 from carl.core.experiment_journal import (
     ClientProfile,
     ExitRecipe,
+    JsonObject,
     OutcomeObservation,
     canonical_json,
     deterministic_id,
@@ -496,6 +497,19 @@ CREATE TABLE assessments (
 
 def default_journal_path() -> Path:
     return user_directories().state / "experiment-journal" / "journal.sqlite3"
+
+
+async def fetch_cdp_cookies(
+    cdp_session: Any, urls: Sequence[str] | None = None
+) -> list[JsonObject]:
+    """Read cookies (including CHIPS partitionKey) from a page CDP session via Network.getCookies.
+
+    With urls queries those URLs; without urls returns cookies for the session page's current
+    URL. Storage.getCookies on a page CDP session returns [] in Chrome and is not used here.
+    """
+    params: dict[str, Any] = {} if urls is None else {"urls": list(urls)}
+    result = await cdp_session.send("Network.getCookies", params)
+    return [dict(cookie) for cookie in result.get("cookies", ())]
 
 
 def _open_private_file(path: Path) -> sqlite3.Connection:

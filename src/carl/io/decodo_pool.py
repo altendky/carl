@@ -62,6 +62,25 @@ HTTPX_TRANSPORT = "httpx"
 _EXPIRY_MARGIN_SECONDS = 30
 
 
+def _wreq_same_site(c: Mapping[str, JsonValue]) -> wreq.SameSite | None:
+    raw = c.get("same_site")
+    if raw is None:
+        raw = c.get("sameSite")
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low == "lax":
+            return wreq.SameSite.Lax
+        if low == "strict":
+            return wreq.SameSite.Strict
+        if low == "none":
+            return wreq.SameSite.Empty
+    if c.get("same_site_strict") is True:
+        return wreq.SameSite.Strict
+    if c.get("same_site_lax") is True:
+        return wreq.SameSite.Lax
+    return None
+
+
 def seed_wreq_jar(jar: wreq.Jar, cookies: Iterable[dict[str, JsonValue]]) -> None:
     for c in cookies:
         domain = str(c["domain"])
@@ -82,6 +101,7 @@ def seed_wreq_jar(jar: wreq.Jar, cookies: Iterable[dict[str, JsonValue]]) -> Non
                 expires=expires,
                 http_only=bool(c["http_only"]),
                 secure=bool(c["secure"]),
+                same_site=_wreq_same_site(c),
             ),
             f"https://{domain.lstrip('.')}{path if path.startswith('/') else '/' + path}",
         )
