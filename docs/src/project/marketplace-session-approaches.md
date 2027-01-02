@@ -1306,6 +1306,200 @@ Pragmatic random-US `_sid` draws (no ASN prefiltering), capped tokens throughout
   carrier-side NAT candidates, not our home IP (never home-ISP addresses; non-exit candidate check
   logs masked prefixes in session `data_json`).
 
+## Minimal TUN tunnel supervisor and slim1 collection run (2027-01-02 ~15:30–16:25 UTC)
+
+### Minimal root TUN helper boundary
+
+The root TUN supervisor at `/usr/local/lib/carl-ebay/pw_tun_supervisor.py` was rewritten as a
+generic, stdlib-only network tunnel primitive (scratch source
+`scratch/browser-cookie-metadata/pw_tun_supervisor.py`, 411 lines vs the previous 474-line
+marketplace-coupled version) plus an unprivileged entry script
+`/usr/local/lib/carl-ebay/tun_user_entry.py` (149 lines, stdlib only, runs as `altendky`).
+Related experiment pattern vocabulary lives in
+[jar health and experiment patterns](jar-health-and-experiment-patterns.md).
+
+- **What root still does:** acquire one of 2 `fcntl` TUN slot locks, create netns + veth +
+  host NAT, apply fail-closed netns `iptables-legacy` rules (non-root OUTPUT allowed only to
+  `lo`, uid 0, and `tun0`; everything else `DROP`), start `sing-box` TUN with a caller-supplied
+  outbound, run a non-marketplace self-test (`api.ipify.org` HTTPS GET as `altendky`, retried up
+  to 4 times with 3s backoff to absorb startup DNS flake), launch
+  `tun_user_entry.py` as `altendky` inside the netns with a scrubbed base env (`env -i` with only
+  `HOME`/`USER`/`LOGNAME`/`XDG_RUNTIME_DIR`/`PATH`, no proxy env vars), wait with timeout, and
+  clean up netns/veth/NAT/iptables and lock on exit.
+- **Generic upstream:** `--upstream-config <json>` accepts either SOCKS5 shorthand
+  (`host`, `port`, `username`, `password`) or a full sing-box `outbound` JSON object under key
+  `outbound` (its `tag` is forced to `proxy` and route `final` points at `proxy`). Root reads no
+  Decodo or Litport credential files and constructs no provider-specific sticky usernames.
+- **Credential lifetime on disk:** root writes `sing-box.json` mode `0600` atomically and
+  **unlinks it as soon as `tun0` is up and running, before the unprivileged self-test or user
+  script runs** (sing-box already loaded config into memory). Caller upstream JSON lives in the
+  user-private credential dir mode `0600` and is unlinked by the caller in `finally`.
+- **User space (`tun_user_entry.py`):** invoked via `/usr/bin/python3 -I` as `altendky` inside the
+  netns. With `--compositor` it starts a private `dbus-daemon` and headless GNOME Wayland
+  compositor (`wayland-tun-<hex>`, `--virtual-monitor 2021x1137`, `GSETTINGS_BACKEND=memory`),
+  then runs `[--python, --user-script, --params-file, --work-dir]` and enforces `--timeout`
+  (kills process group on expiry) and terminates compositor/dbus process groups in `finally`.
+- **Polkit scope narrowed:** `/etc/polkit-1/rules.d/50-carl-pw-ns.rules` now passwordless-allows
+  only `/usr/local/lib/carl-ebay/pw_tun_supervisor.py` (previously also allowed
+  `pw_ns_supervisor.py` and `pw_ref_supervisor.py`; those still work via normal interactive
+  polkit auth). `49-carl-ebay-ns.rules` (`supervisor.py`) was left unchanged. Backups of the old
+  supervisor and polkit rule are in `/usr/local/lib/carl-ebay/backup-pre-slim-*` and local agent
+  temp. Note `pw_tun_supervisor.py` CLI changed to `--upstream-config`, `--params-file`,
+  `--user-script`, `--python`, `--timeout`, `--label`, `--compositor`, `--no-selftest` (old
+  `--exit-kind`/`--token`/`--mode`/`--runner-script` flags removed).
+- **Smoke test (non-marketplace):** full run with `--compositor` finished in **6.83s** wall;
+  user-script `api.ipify.org` IP matched self-test `expected_exit_ip` (`99.35.229.186` kilo
+  exit), Wayland socket existed, `sing-box.json` was already absent, process uid was 1000. After
+  smoke and the full collection run, `ip netns list` and process checks showed **0 leaked
+  namespaces, sing-box, supervisor, or inner runner processes**.
+
+### slim1 setup (single-exit steady vs burst/rest, streaming Carl verification)
+
+Outer coordinator `scratch/browser-cookie-metadata/run_slim_collection.py` (runs on main repo
+venv, user space; all journal writes on one coordinator thread):
+
+- Two parallel origin arms on the slim supervisor, both using `pattern_id`
+  `mint_litport_mobile_random_us` with versioned `pattern_params`:
+  - `steady` (`inter_mint_gap_s` 3.0s, `burst_size` 0) and `burst_rest` (`burst_size` 11,
+    `inter_mint_gap_s` 1.5s inside burst, `rest_after_burst_s` 60.0s after each 11 attempts).
+  - Inner runner `pw_mint_inner.py` unchanged: one Chrome (natural branded channel, Wayland, no
+    proxy flags) per TUN session, fresh isolated `browser.new_context(no_viewport=True)` per
+    mint, mouse click into search box + keyboard typing + Enter, home dwell 5s / search dwell
+    8s, `max_attempts` 44 per origin session, `no_pass_stop_attempts` 6 (`origin_dud_early_stop`
+    when 0 passes after 6 mints), `rolling_fail_window` 12 (`origin_rolling_yield_collapsed`
+    when 0 passes in last 12 after at least 2 earlier passes), `max_wall_seconds` 2700.
+  - Outer user-space origin retry: `max_origin_retries` 1 (up to 2 origin sessions per arm on
+    early stop), `origin_sid` = fresh 12-hex-char Litport `_sid` with `_country-us` and
+    `_sttl-86400`, mobile SOCKS5 via TUN on port `5337`. New sticky origin session takes ~16s
+    from retry start to `READY` on the slim helper.
+- Streaming journal ingest: inner `mints.json` (written atomically per mint) is polled every
+  2s by each arm thread; each mint's steps are recorded immediately into the journal under a
+  pre-created `jar_collection_session` parent (`batch_journal_id`
+  `c8b5b354-cd0f-49a2-9d36-a6e4d8c47605`), with `sameSite` and CDP `partitionKey` metadata
+  attached via `record_cookie_attributes` without changing content-hashed `jar_id`.
+- Non-wave Carl verification (streamed as jars minted, not after all minting):
+  - Max 2 concurrent verifications, at most one new verification dispatched per 4s plus random
+    0.3–2.2s start jitter. Each candidate verified with Carl `wreq` (`sameSite` preserved) on a
+    **fresh `kilo` HTTP target session (`_sid`) per verification**, 2 queries (mint query and
+    a fixed offset query from pool), 5s Q1→Q2 gap. All 48 candidates used **48 distinct
+    observed target IPs**.
+  - Initial verdict `liked` (2/2 pass) or `suspect` recorded immediately. Each initial `suspect`
+    was rechecked once 40–90s (random jitter) later on another fresh `kilo` target with the
+    **same 2 query terms**; recheck assessment superseded the initial via `supersedes_id`.
+  - Journal `exits` identity note: `ExitRecipe.exit_id()` hashes `key_dict()` which contains
+    `group_name`, `network_path`, `gateway_host`, `gateway_port`, and `sticky_username` — **not**
+    `session_token`. Earlier `collect_good_jars.py` left `sticky_username` `None` so all origin
+    and verify sessions shared few `exit_id`s. This run sets nonsecret labels
+    (`litmob_<origin_sid>`, `litkilo_<vsid>`) in `sticky_username` so `exit_id` is unique per
+    sticky session.
+
+### slim1 results: origin quality, ~25-search origin collapse, and costs
+
+Litport balance went `6.7686 → 3.4858` during `slim1` (charged **$3.28272** total: **$3.25973**
+mobile `mobile-litport` at $5.49/GB for **593.8 MB** and **$0.02299** kilo verification at
+$1.19/GB for **19.3 MB** — i.e. Carl search verification on `kilo` cost ~$0.0002 per query).
+Mobile traffic averaged **~6.7 MB per mint attempt** (~6.4 MB/mint in `scale1`), giving
+**$0.084 mobile spend per final `liked` jar** (39 `liked` jars total: 22 from `steady` arm, 17
+from `burst_rest` arm). After subsequent tiny post-checks (including a paired mobile-target
+control), balance was **$3.428** — remaining budget is low enough to warrant a top-up decision
+before another large mobile collection run. Hard token `allowanceBytes` caps (`620 MB` mobile,
+`150 MB` kilo) bounded worst-case spend so the $3.0 floor could not be breached.
+
+Four fresh origin sessions were sampled (2 per arm):
+
+| Origin round | Observed exit IP / ASN | Pacing | Chrome pass | First-window yield and rate | Collapse | Distinct IPs over session |
+| --- | --- | --- | --- | --- | --- | --- |
+| `steady_r0` | `174.195.193.240` Verizon `AS6167` | steady 3s gap | **0/6** | 0 passes | `origin_dud_early_stop` at 6 | 1 (`174.195.193.240` throughout) |
+| `steady_r1` | `107.77.228.187` AT&T `AS20057` | steady 3s gap | **26/39** (66.7%) | **26/27 (96.3%)** in first 18.04 min = **1.44 Chrome pass/min** (median mint 25.6s; one 355.5s outlier mint) | **0/12** after m26 (`origin_rolling_yield_collapsed` at 39) | 1 (`107.77.228.187` over 25.7 min) |
+| `burst_rest_r0` | `107.77.213.231` AT&T `AS7018` | bursts of 11, 1.5s gap, 60s rest | **22/37** (59.5%) | **22/25 (88.0%)** in first 14.83 min = **1.48 Chrome pass/min** (median mint 28.7s) | **0/12** after m24 (`origin_rolling_yield_collapsed` at 37) | 1 (`107.77.213.231` over 23.0 min) |
+| `burst_rest_r1` | `172.58.254.47` T-Mobile `AS21928` | bursts of 11 | **0/6** | 0 passes | `origin_dud_early_stop` at 6 | 1 (`172.58.254.47` throughout) |
+
+Observations vs hypotheses (kept explicit for later analysis):
+
+- **Observed — carrier draw dominates first-window Chrome yield again:** the two AT&T mobile
+  origins passed 48/52 (92.3%) of their first 27 / 25 mints, while the one Verizon and one
+  T-Mobile origin passed 0/12 combined (both triggered dud early stop). N=2 good origins and 2
+  dud origins is a small draw, not a population rate.
+- **Observed — non-roaming origin collapse at ~22–26 searches:** unlike `scale1` (`steady_fast`,
+  mean ~28.6s/mint, shorter dwells 3.5s/6.5s, exit IP roamed across 3 AT&T `107.77` subnets
+  within 19.4 min and finished **34/37 with last 18 consecutive passes**), in `slim1` sticky
+  `_sttl-86400` held **one IP for 23–26 min with zero roaming**, and both good origins flipped
+  into 12 consecutive Chrome search failures after ~22–26 passes (~15–18 min, ~1.44–1.48 origin
+  Chrome searches/min). In those fails `home_initial` failed but `home_reload_1` still produced
+  `home_ok=True` — search specifically rejecting on the origin, not total connectivity loss.
+- **Labelled hypothesis (not proven):** collapse tracks a **per-exit-IP search request budget /
+  rate window at eBay/Akamai** (rather than per-jar health or session-clock age). Supporting
+  contrast: `scale1` spread similar count over ~19 min across 3 exit IPs and never collapsed;
+  `slim1` concentrated ~25 searches onto 1 IP for 15–18 min and both hit walls near the same
+  count and rate. **Confound:** `steady` and `burst_rest` each have N=1 non-dud origin with
+  different origin draws, so pacing vs origin identity is not isolated by this sample. Decisive
+  follow-up: (a) hold exit IP fixed and rotate only `_sid` vs hold `_sid` and force IP change;
+  (b) compare two concurrent sessions on the same exit IP vs different exit IPs at the same
+  combined query rate; (c) replicate non-roaming collapse across >=5 AT&T origins per pacing
+  arm with paired interleaved arms.
+- **Observed — single-mint multi-minute stall without network death:** one `steady_r1` mint
+  (m20) took **355.5s** (vs median 25.6s) while `tun0` still carried ~1 MB up/down per 5s on
+  already-established connections and `sing-box` logged no new connections; the loop then
+  resumed on its own. Inner `pw_mint_inner.py` checks `max_wall_seconds` only between mints and
+  has un-timeout'd awaits (`page.evaluate` in `record()`), so a per-mint `asyncio.wait_for`
+  cap and context-close timeout in user space are needed to bound single-mint stalls.
+
+### Carl verification lessons from slim1: wave artifacts vs target-pool false rejects
+
+- **Streaming staggered verification removed wave false-failures:** initial verification passed
+  **38/48 (79.2%)** on 48 distinct target IPs, and fresh-target rechecks passed only **1/10**
+  of initial `suspect` jars (confirming 9/10 initial `suspect`). Contrast with parallel-wave
+  verification of `scale1` jars ~20–40 min after minting, where initial verification passed
+  only 14/34 but staggered rechecks raised final `liked` to 30/34. Conclusion: lockstep parallel
+  verification created cross-target failure waves; spaced verification on distinct targets has
+  high initial `suspect` precision on `kilo` — but `kilo` target choice still produced false
+  rejects below.
+- **`kilo` verification targets falsely rejected 3 healthy jars (`verify_target_kilo_vs_mobile`):**
+  - Three late-window `steady_r1` jars (`m20`, `m22`, `m25`), each `liked` at initial streaming
+    verification, later failed `403,403` on **3 distinct fresh `kilo` targets** (`158.46.196.85`
+    `AS213541`, `50.126.47.199` `AS5650`, `99.128.35.68` `AS7018`) at 16:07:46–16:08:21 UTC and
+    were marked `suspect`.
+  - In follow-up **paired same-target controls on Litport mobile targets** (a reference `liked`
+    jar `steady_r1 m0` and test jar each run 2 fresh queries on the **same** mobile target
+    sticky session, order alternated per pair), **all 3 passed 2/2 while reference also passed
+    2/2** (`ref=2/2` on target IPs `174.231.129.163`, `172.59.211.161`, `174.193.192.108`).
+    All 3 were restored to `liked` via new `liked` assessments with `supersedes_id`. Their
+    `kilo` failures were attributable to those `kilo` target exits, not jar health.
+  - Implication: `kilo` is very cheap for Carl searches but is **not** a clean oracle for
+    `liked`/`suspect` jar gating. A jar marked `suspect` on one `kilo` target pair is better
+    treated as unconfirmed until checked against a passing reference control on the same
+    target or on a mobile target pair (`probe_delay_cadence_ab` / paired reference gate).
+- **Burning origin IP did not burn tested jars minted on it (`sibling_origin_spillover`):**
+  - After `burst_rest_r0` origin had collapsed into 12 straight Chrome search 403s, 3 `liked`
+    jars from its late pre-collapse window (`m20`, `m21`, `m24`) still passed **3/3 jobs, 6/6
+    queries `200` (60 listings)** in Carl on fresh `kilo` targets (`57.138.33.214`, `73.44.84.122`,
+    `76.248.222.111`).
+  - For `steady_r1`, 6/6 total tested pre-collapse `liked` jars from both good origins remained
+    healthy cross-exit when checked on targets that admitted them (3/3 `kilo` on `burst_r0`,
+    3/3 mobile paired on `steady_r1`). Small sample (6 tested of 39 `liked`), and none of those
+    jars was pushed to failure on cross-exit targets to measure its own budget — survival only.
+- **12h idle longevity — first paired same-target sample (small N=3, carrier confound noted):**
+  - Important hygiene lesson: `reverified-liked-jars.json` (30 `scale1` jars) is **not** an
+    untouched idle pool — `use1` subsequently used 24 of the 30 and left `suspect` verdicts on
+    them via `run_jar_use_patterns_v1`. Six jars remained untouched (only assessors
+    `collect_good_jars_v1` and `staggered_reverify_v1`, latest verdict `liked`). Always filter
+    candidate controls by assessment lineage (`assessor` + `supersedes_id` chain) in the
+    journal before labelling a jar "idle" or "unused".
+  - Testing 3 of those 6 untouched jars (~12.2h since mint, zero searches since initial mint
+    verification) on **mobile** targets in paired same-target controls: **1/3 stayed `liked`
+    (2/2)** and **2/3 failed 0/2** while the reference `liked` jar passed **2/2 on the exact
+    same target** (`172.56.241.98`, `166.216.158.86` for the two failures; `107.77.220.50` for
+    the one pass).
+  - Confound: the single pass was on an **AT&T** mobile target (`107.77`, matching the `scale1`
+    AT&T mint origin) and the two paired failures were on **T-Mobile-family** targets
+    (`172.56`, `166.216`). So data cannot yet separate 12h age decay from target-carrier match.
+    Clean follow-up: test untouched 12h/24h/48h jars with paired reference controls on both
+    AT&T-matched and T-Mobile-matched targets (`life_idle_horizon_spotchecks` +
+    `life_paired_idle_sibling`). Current `carl_ebay_search` active `liked` count from `slim1`
+    is **39** (17 from `burst_rest_r0`, 22 from `steady_r1`), and `slim1` batch + follow-ups are
+    recorded in the journal (summary observation `f30ff05f-f901-4c1e-90ba-073e9eaf164e`,
+    follow-up observation `e6730c03-cab9-417a-bfff-6b9cb8a55d09`).
+
 ## Practical guidance
 
 - Do not judge an exit by its first response alone. First-hit `Error Page` on eBay
