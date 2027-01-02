@@ -1260,6 +1260,51 @@ winner jar **works in Carl cross-exit and cross-carrier** (even on T-Mobile targ
 Chrome directly). Total Litport spend across all tests (non-marketplace + 12 Chrome + 8 anonymous
 wreq + 6 cross Carl queries) was **~$0.855**, leaving **~$9.145** on balance.
 
+### Litport broad sweep follow-up (2027-01-02 ~01:47–02:10 UTC)
+
+Pragmatic random-US `_sid` draws (no ASN prefiltering), capped tokens throughout:
+
+- **Mobile Chrome TUN pass rate rises to 6/12 (50%):** first batch 1/6, second batch 5/6 (sessions
+  idx 1–5 all passed both searches `200` with 62 listings each). Pool totals across all Chrome TUN:
+  `mobile-litport` **6/12 (50%)**, `residential-kilo` **0/6**, `isp-litport` **0/5 completed**
+  (plus 1 pre-Chrome netns DNS smoke-check failure, no eBay traffic).
+- **Carrier mix on 12 mobile draws (Cymru ASN lookups):**
+  - AT&T (`AS7018` and `AS20057`): 6 draws, **5 won** (`107.77.222.126` `AS7018`, `166.216.158.231`
+    `AS20057`, `166.216.158.198` `AS20057`, `107.77.211.22` `AS7018`, `107.77.222.98` `AS7018` won;
+    only `107.77.228.187` `AS20057` failed after reload). Across all 12 mobile sessions,
+    **`home_initial` 200 predicted search pass 5/5 (100%), while initial 403 → reload 200 went
+    only 1/7 (14%)** (small n=12 descriptive signal; all 5 AT&T winners had `home_initial` 200).
+  - T-Mobile `AS21928`: 5 draws, **1 won** (`172.59.203.34` — passed both searches after
+    `home_initial` 403 → reload 200; shows T-Mobile is not universally blocked, just lower yield).
+  - Verizon `AS6167`: 1 draw, 0 won.
+  - Sticky draws cluster into carrier `/24`s: `166.216.158.231`/`.198` and `107.77.222.126`/`.98`
+    pairs share a `/24` and both won within each pair.
+- **ISP pool low subnet diversity:** 5 completed sessions drew exits in only **two `/24` subnets**
+  (`16.221.39.15`/`.48` on `AS11404`, and `216.65.155.221`/`.225`/`.230` on `AS6079`/`AS7843`, three
+  in one /24). All flipped home `403`→`200` on reload and failed search `403`.
+- **All 6 mobile winner jars work in Carl on cheap residential `kilo` targets:** seeded Carl
+  `wreq` (`ProxyWreqAcquirer`, 2 queries with 5s gap on 1 fresh `kilo` target exit per winner)
+  passed **6/6 jobs, 12/12 queries `200 usable_results` (60 listings)** on targets in Verizon
+  (`AS6167`), Charter (`AS20115`), `AS33363`, `AS21565`, Comcast (`AS7922`), and `AS18683`. Winner
+  jar IDs: `66e4ea05…` (also still passing at **38 min age**), `6ab44863…` (`69` cookies),
+  `be6c5b2e…` (`70`), `fc0c4d2f…`, `8ab99023…`, `a122e54b…` — all `ns1`/`tmx_guid` present.
+  Cross-exit Carl check earlier also confirmed winner `66e4ea05…` works on **Decodo mobile**
+  targets (2/2 jobs, 4/4 queries `200`).
+- **Pure Carl `wreq` without Chrome on `kilo` fails outright:** 6 fresh sessions each doing home →
+  reload → 2 searches went **12/12 `403` on home+reload** and **12/12 `403` on searches** (0/6
+  sessions) — unlike Chrome, Carl `wreq` alone does not flip home on reload here.
+- **Traffic and cost reconciliation (via `usage` API with explicit current-day `from`/`to`; default
+  `usage` window excludes current UTC day):** chargeable bytes were `kilo` **146.02 MB**, mobile
+  tokens combined **244.99 MB** (125.50 + 119.49 MB for 12 Chrome sessions + cross checks), ISP
+  **86.03 MB** — total **~477 MB ≈ $1.604** at pool rates, matching balance `10 → $8.396`.
+  Mobile Chrome cost ~20 MB/session; at 50% yield that is roughly **~40 MB mobile traffic (~$0.22
+  per good Chrome-minted jar)**. Subsequent searches on cheap `kilo` (`$1.19/GB`) worked 100% with
+  those jars — practical lane is **mint on random US `mobile-litport`, search on cheap targets in Carl**.
+- **WebRTC note on mobile TUN:** winners and several non-winners showed a second public `srflx`
+  candidate in AT&T mobile ranges (`166.170.*`, `166.177.*`, `107.92.*`) alongside the exit IP —
+  carrier-side NAT candidates, not our home IP (never home-ISP addresses; non-exit candidate check
+  logs masked prefixes in session `data_json`).
+
 ## Practical guidance
 
 - Do not judge an exit by its first response alone. First-hit `Error Page` on eBay
