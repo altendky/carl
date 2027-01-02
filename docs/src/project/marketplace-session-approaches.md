@@ -1298,8 +1298,9 @@ Pragmatic random-US `_sid` draws (no ASN prefiltering), capped tokens throughout
   tokens combined **244.99 MB** (125.50 + 119.49 MB for 12 Chrome sessions + cross checks), ISP
   **86.03 MB** — total **~477 MB ≈ $1.604** at pool rates, matching balance `10 → $8.396`.
   Mobile Chrome cost ~20 MB/session; at 50% yield that is roughly **~40 MB mobile traffic (~$0.22
-  per good Chrome-minted jar)**. Subsequent searches on cheap `kilo` (`$1.19/GB`) worked 100% with
-  those jars — practical lane is **mint on random US `mobile-litport`, search on cheap targets in Carl**.
+  per good Chrome-minted jar)**. Subsequent searches on cheap kilo residential targets (at 1.19 USD
+  per GB) worked 100% with those jars — practical lane is to mint on random US mobile-litport
+  sessions and search on cheap targets in Carl.
 - **WebRTC note on mobile TUN:** winners and several non-winners showed a second public `srflx`
   candidate in AT&T mobile ranges (`166.170.*`, `166.177.*`, `107.92.*`) alongside the exit IP —
   carrier-side NAT candidates, not our home IP (never home-ISP addresses; non-exit candidate check
