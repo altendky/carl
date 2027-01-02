@@ -1,6 +1,7 @@
 """Pure types and canonical identity helpers for the experiment observation journal."""
 
 import json
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -49,6 +50,47 @@ def normalize_cookies(cookies: Any) -> list[JsonObject]:
         normalized.append(dict(cookie))
     normalized.sort(key=canonical_json)
     return normalized
+
+
+def merge_cdp_cookie_metadata(
+    cookies: Iterable[Mapping[str, Any]], cdp_cookies: Iterable[Mapping[str, Any]]
+) -> list[CookieMapping]:
+    """Return copies with CDP partitionKey (and sameSite when absent) for attribute recording.
+
+    Matches on (name, domain without leading dot case-insensitively, path) — the same key
+    record_cookie_attributes uses. Pass results to record_cookie_attributes; do not re-hash
+    them as jar identity, so jar content_sha256 values stay unchanged.
+    """
+    by_key: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    for cd in cdp_cookies:
+        key = (
+            str(cd["name"]),
+            str(cd.get("domain") or "").lower().lstrip("."),
+            str(cd.get("path") or "/"),
+        )
+        by_key[key] = cd
+
+    merged: list[CookieMapping] = []
+    for c in cookies:
+        out = dict(c)
+        key = (
+            str(c["name"]),
+            str(c.get("domain") or "").lower().lstrip("."),
+            str(c.get("path") or "/"),
+        )
+        match = by_key.get(key)
+        if match is not None:
+            pk = match.get("partitionKey")
+            if pk is not None:
+                out["partitionKey"] = pk
+            if (
+                out.get("sameSite") is None
+                and out.get("same_site") is None
+                and match.get("sameSite") is not None
+            ):
+                out["sameSite"] = match["sameSite"]
+        merged.append(out)
+    return merged
 
 
 def jar_ids_for_cookies(cookies: Any) -> tuple[str, str]:

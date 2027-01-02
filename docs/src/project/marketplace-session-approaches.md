@@ -1169,6 +1169,20 @@ rather than normalized away, so downstream analysis can interpret them. Jars wit
 `cookie_attrs_coverage_meaning = 'not_recorded'` (321) lack recorded
 `sameSite` and are never defaulted to `'Lax'`.
 
+CHIPS `partitionKey` capture (added after v5): `fetch_cdp_cookies(cdp_session, urls=None)`
+in `carl.io.experiment_journal` reads cookies via CDP `Network.getCookies` on a page CDP
+session (`Storage.getCookies` on a *page* target returned `[]` in live Chrome checks, whereas
+`Network.getCookies` returned CHIPS `partitionKey`). `merge_cdp_cookie_metadata(cookies,
+cdp_cookies)` in `carl.core.experiment_journal` overlays `partitionKey` (and `sameSite` only
+when absent) matched on `(name, normalized domain, path)`; pass its result to
+`record_cookie_attributes(jar_id, merged, source=...)` rather than re-hashing it, keeping
+`content_sha256` unchanged. Verified live on branded Chrome against a loopback `Partitioned`
+cookie: `partition_key` and `same_site` landed in `jar_cookie_attributes` with identical
+`content_sha256` before and after. Separately, Carl's `seed_wreq_jar` now maps `sameSite` /
+`same_site` strings and `same_site_lax`/`same_site_strict` flags to `wreq.Cookie(same_site=...)`
+(`wreq.SameSite.Lax`/`Strict`/`Empty`, where `Empty` serializes as `SameSite=None`; unknown or
+absent values omit the directive as before).
+
 ## Practical guidance
 
 - Do not judge an exit by its first response alone. First-hit `Error Page` on eBay

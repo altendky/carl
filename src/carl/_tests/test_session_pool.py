@@ -25,6 +25,7 @@ import wreq.blocking
 from carl._tests.test_decodo import _settings
 from carl.core.configuration import SessionPoolConfiguration
 from carl.core.http import FormField, RequestPlan
+from carl.core.models import JsonValue
 from carl.core.routing import DecodoProduct
 from carl.core.session_pool import (
     DEFAULT_WORK_LIMITS,
@@ -43,6 +44,7 @@ from carl.io.decodo_pool import (
     DecodoRoute,
     configured_policy,
     httpx_client_factory,
+    seed_wreq_jar,
     wreq_client_factory,
 )
 from carl.io.direct_search import _ebay_search, _run_pooled
@@ -1133,3 +1135,41 @@ async def test_direct_search_leaves_a_refused_exit_and_the_next_run_reuses_the_g
     exposed = json.dumps([first, second]) + caplog.text
     for secret in ("proxy-secret", "refused-", "accepted", "host=only"):
         assert secret not in exposed
+
+
+def test_seed_wreq_jar_preserves_same_site_flags() -> None:
+    base: dict[str, JsonValue] = {
+        "domain": ".ebay.com",
+        "path": "/",
+        "http_only": False,
+        "secure": True,
+        "session": True,
+    }
+    cases: list[tuple[str, dict[str, JsonValue], tuple[bool, bool], str | None]] = [
+        ("c_lax", {"sameSite": "Lax"}, (True, False), "SameSite=Lax"),
+        ("c_strict", {"sameSite": "Strict"}, (False, True), "SameSite=Strict"),
+        ("c_none", {"sameSite": "None"}, (False, False), "SameSite=None"),
+        (
+            "c_lax_flag",
+            {"same_site_lax": True, "same_site_strict": False},
+            (True, False),
+            "SameSite=Lax",
+        ),
+        ("c_strict_flag", {"same_site_strict": True}, (False, True), "SameSite=Strict"),
+        ("c_unspec", {"sameSite": "unspecified"}, (False, False), None),
+        ("c_omit", {}, (False, False), None),
+    ]
+    cookies: list[dict[str, JsonValue]] = [
+        {**base, "name": name, "value": "v", **extra} for name, extra, _, _ in cases
+    ]
+    jar = wreq.Jar()
+    seed_wreq_jar(jar, cookies)
+
+    for name, _, flags, directive in cases:
+        found = jar.get(name, "https://ebay.com/")
+        assert found is not None
+        assert (found.same_site_lax, found.same_site_strict) == flags, name
+        if directive is None:
+            assert "SameSite" not in str(found), name
+        else:
+            assert directive in str(found), name
