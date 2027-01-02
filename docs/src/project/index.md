@@ -20,6 +20,9 @@ Decodo mobile, cookie handoff, and browser fingerprint experiments for eBay,
 Amazon, Reverb, and Facebook.
 The [network session pool design](session-pool-design.md) proposes shared management
 of cookies, exits, and live marketplace sessions.
+The [jar health and experiment patterns](jar-health-and-experiment-patterns.md) design
+sets out jar lifecycle health, pool scheduling rules, and an ongoing catalog of patterns
+to observe and sample by journal data gaps over time.
 
 Facebook Marketplace and eBay have source-specific acquisition and extraction
 adapters. Operation, provenance, artifact, storage, and review interfaces are
