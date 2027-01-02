@@ -1183,6 +1183,83 @@ cookie: `partition_key` and `same_site` landed in `jar_cookie_attributes` with i
 (`wreq.SameSite.Lax`/`Strict`/`Empty`, where `Empty` serializes as `SameSite=None`; unknown or
 absent values omit the directive as before).
 
+## Litport UDP / TUN evaluation (2027-01-02)
+
+Live test of Litport pay-per-GB pools (balance top-up $10, confirmed via API `unitsAvailable` = 10
+with `unitsExpireAt` null). API key (`lit_...`) read from a local `0600` file outside the repo;
+never printed or committed. Per [Litport docs](https://litport.net/docs/api/tokens) and
+[PPG username grammar](https://litport.net/docs/ppg-proxies):
+
+- Hard traffic caps via `allowanceBytes` on PPG tokens ("can stop a little short of its cap, never
+  goes over it"); creates use `externalRef` idempotency keys. Left the user's pre-existing uncapped
+  token (`9983736`) untouched and created two dedicated test tokens: fixed `residential-kilo`
+  token (0.3 GB cap) and fixed `mobile-litport` token (0.2 GB cap).
+- Username suffixes on fixed-pool tokens: `<base>_country-us_sid-<sid>_sttl-3600` (omit `_pool-`
+  on fixed tokens; flexible/auth-parameter tokens require `_pool-<authKey>`). Only the **first 15
+  characters of `sid`** are used; `sttl` is in seconds (1–86400 honored, default fallback 600).
+  Kilo `authKey` = `residential-kilo` ($1.19/GB, `httpPort` 1337, `socks5Port` 5337, `udp` true);
+  `mobile-litport` ($5.49/GB, `socks5Port` 5337, `udp` true); `isp-litport` ($0.99/GB, UDP true).
+  `residential-lima` ($1.49/GB) has `udp` false. `_country-us` verified supported (`us` in
+  `GET /api/v1/pay-per-gb/geo?pool=residential-kilo&level=country`).
+- Root TUN helper `/usr/local/lib/carl-ebay/pw_tun_supervisor.py` extended with optional
+  `--upstream-config <json path>` (`{host, port, username, password}`, mode `0600`) to point its
+  `sing-box` SOCKS5 outbound at non-Decodo gateways; defaults unchanged when omitted. Updated via
+  one user-approved `pkexec install`. Runners: `scratch/browser-cookie-metadata/pw_litport_tun_runs.py`
+  (pure Litport, no Decodo cross-checks, in local git-ignored `scratch/`) and session-temp script
+  `/data/tmp/agents/cuKRPFdfOG/litport_cross_carl_check.py` for cross-Carl checks.
+
+### Non-marketplace protocol and containment results
+
+- **SOCKS5 UDP ASSOCIATE on non-443 ports works (unlike Decodo):** via `hub-us-10.litport.net:5337`
+  with a sticky `_country-us_sid-..._sttl-3600` username, STUN binding to `stun.l.google.com:19302`
+  returned **5/5** (RTTs 193–302 ms) and `stun.cloudflare.com:3478` returned **5/5** (RTTs 187–248 ms)
+  — versus Decodo where UDP 3478/19302 time out and mobile `ASSOCIATE` returns error 2. **UDP mapped
+  (`srflx`) IP == TCP exit IP exactly** on both probes.
+- **TCP stickiness and geo:** repeated requests with the same `_sid` returned the same exit IP;
+  distinct `_sid` returned different US exit IPs. Observed carriers on non-marketplace preflights:
+  T-Mobile (`AS21928`) and Cox (`AS22773`).
+- **Fail-closed TUN `verify` on Litport:** US exit IP (`70.184.191.208`), WebRTC `srflx` == exit IP,
+  `non_exit_public_present` false (0 home IP leak); Chrome NetLog showed QUIC/H3 ALPN negotiation.
+  All 12 TUN eBay sessions below kept `tun0` fail-closed non-root routing with no proxy flags.
+
+### Chrome TUN eBay results (`paced_v1`, natural Chrome 159, no proxy flags)
+
+| Pool | Chrome search pass | Step pattern | Exit ASNs observed | Charged spend |
+| --- | --- | --- | --- | --- |
+| `residential-kilo` US (6 sessions, 6 fresh `_sid`) | **0/6** | All 6 `home_initial` 403 `Error Page` → `home_reload_1` 200 home; `browse_category` 2/6 200 (4 403); `search_1` 6/6 403 `Error Page` | Comcast `AS7922` (4), Optimum `AS6128` (1), Spectrum `AS11427` (1) — real US cable ISPs | **$0.152** (~$0.025/session) |
+| `mobile-litport` US (6 sessions, 6 fresh `_sid`) | **1/6** | Winner exit had `home_initial` **200 first try** (no reload step), `browse_category` 200, `search_1` **200 usable_results (62 listings)**, `search_2` **200 usable_results (62 listings)**. Other 5: `home_initial` 403 → reload 200, search 0/1 (`403`) | Winner `107.77.222.126` = **AT&T `AS7018`**; losers: T-Mobile `AS21928` (4), Verizon `AS6167` (1) | ~**$0.69** incremental (`unitsAvailable` 9.85 → 9.16 before cross-Carl) |
+
+- **Cookie markers after winner:** Litport winning jar (`66e4ea05-…`, 56 cookies) has **`ns1=True`,
+  `tmx_guid=True`, `__gads=True`** — same markers as Decodo AT&T winners (`b1419d98…`, ~70 cookies).
+  Cross-check with step jars on AT&T `pw_ab_netns_session` `bb004fac…` confirms `ns1`, `tmx_guid`,
+  and ad-sync cookies (`casalemedia`, `pubmatic`, `rubiconproject`, `openx`) appear **after**
+  `search_1`/`search_2` succeed (AT&T `home` steps also had `ns1=False`, 37–41 cookies). Missing
+  `ns1` on failing sessions is a symptom of failed search, not a separate pre-search deficit.
+- **WebRTC on mobile TUN:** 5/6 sessions had 1 public candidate == exit IP; 1/6 (winner, AT&T) had
+  2 public `srflx` candidates (`107.77…` and `107.92…` — both AT&T mobile ranges, `107.92` carrier
+  NAT secondary candidate, **not** our home IP; `exit_ip_in_candidates` true). Worth noting for
+  WebRTC-based checks on cellular egress.
+
+### Cross-exit Carl `wreq` portability of the Litport winner jar
+
+`ProxyWreqAcquirer` (Carl's Chrome154/Linux `wreq` transport, HTTP CONNECT to Litport hub `1337`,
+seeded via `seed_wreq_jar` from the Litport winner jar) on **3 fresh Litport mobile target exits**,
+2 queries per target with 5s gaps (`full_snapshot` jar exports after each query in journal):
+
+| Target slot | Target exit IP / ASN | Result |
+| --- | --- | --- |
+| 0 | `172.56.242.137` — T-Mobile `AS21928` | **2/2 `200 usable_results`** (60 listings each) |
+| 1 | `172.56.104.215` — T-Mobile `AS21928` | **2/2 `200 usable_results`** (60 listings each) |
+| 2 | `107.77.212.70` — AT&T `AS7018` | **2/2 `200 usable_results`** (60 listings each) |
+
+**Takeaway:** Litport's UDP/networking stack is substantially healthier than Decodo's (non-443 UDP
+works, UDP==TCP IP, low RTT, strong hard byte caps). On eBay admission, carrier pattern repeated
+across providers: AT&T (`AS7018`/`AS20057` family) mobile exits passed Chrome search, while T-Mobile
+`AS21928` and Verizon `AS6167` mobile exits mostly failed fresh Chrome — yet a Chrome-minted AT&T
+winner jar **works in Carl cross-exit and cross-carrier** (even on T-Mobile target IPs that failed
+Chrome directly). Total Litport spend across all tests (non-marketplace + 12 Chrome + 8 anonymous
+wreq + 6 cross Carl queries) was **~$0.855**, leaving **~$9.145** on balance.
+
 ## Practical guidance
 
 - Do not judge an exit by its first response alone. First-hit `Error Page` on eBay
