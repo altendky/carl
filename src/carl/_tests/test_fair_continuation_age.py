@@ -116,15 +116,22 @@ async def test_publish_runs_before_old_same_root_initial_backlog_drains(
                 return CompletedWork(result={"state": "saved"})
             if not first_initial:
                 first_initial = True
-                # Hold the first CPU slot until capture has durably handed off.
-                # This makes a real CPU publication contend with the old backlog.
+                # Hold the first CPU slot until capture has durably handed off and the
+                # continuation is also admitted into the in-memory ready set. Persisting the
+                # resume descriptor alone leaves a race where pre-filled initial tasks in
+                # memory drain before the next storage refresh admits the continuation.
                 with anyio.fail_after(15):
                     while True:
                         snapshot = await LogicalExecutionStorage(database._connections).load(
                             "downloaded"
                         )
+                        admitted = bool(harness.runtimes) and any(
+                            task.identifier == "downloaded"
+                            for task in harness.runtimes[-1].scheduler.ready_tasks
+                        )
                         if (
-                            snapshot is not None
+                            admitted
+                            and snapshot is not None
                             and isinstance(snapshot.resume_descriptor, dict)
                             and isinstance(snapshot.resume_descriptor.get("stage"), dict)
                             and snapshot.resume_descriptor["stage"].get("identifier")
